@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_read_ada.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -56,6 +57,8 @@ bool Verifier::WindowRecorder::head() {
                     head_q8 = true;
                 }
                 hc_fused_read(h, cs);
+            } else if (!ple_open && !lz_open && hc_read_ada_supported(fa.data(), T)) {
+                hc_read_ada(fa.data(), T, cs);
             } else {
                 fused_gr_read_multi(fa.data(), T, v_.xn_, cs);
             }

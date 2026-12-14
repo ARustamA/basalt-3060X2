@@ -846,6 +846,7 @@ private:
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    uint8_t* mid_yq_ = nullptr;                               // sm_86/89 mid_chain_ada output q8_1 (apart from xq_)
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta

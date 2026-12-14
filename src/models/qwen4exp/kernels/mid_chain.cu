@@ -644,8 +644,16 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
 }
 }  // namespace
 
+#ifndef MID_VARIANT
+bool mid_ada_device();
+void mid_ada_init();
+bool mid_ada_supported(const MidChainArgs& a);
+void mid_ada(const MidChainArgs& a, void* stream);
+#endif
+
 void MID_FN(mid_chain_init)() {
 #ifndef MID_VARIANT
+    if (mid_ada_device()) { mid_ada_init(); return; }
     mid_chain_init_a3b();
 #endif
     MidDev& d = mid_dev();
@@ -697,6 +705,7 @@ bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
+    if (mid_ada_device()) return mid_ada_supported(a);
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
@@ -709,6 +718,7 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT
+    if (mid_ada_device()) { mid_ada(a, stream); return; }
     if (a.rec.n_embd == 2048) { mid_chain_a3b(a, stream); return; }
 #endif
     MidDev& d = mid_dev();

@@ -357,3 +357,23 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 ### 3. KV 캐시 선택 요약 (`--kv int8` vs `--kv nvfp4`)
 - **`--kv int8` (품질 우선 · 기본 권장)**: FP16 대비 KLD `+0.001` 수준으로 사실상 무손실. 짧은~중간 컨텍스트에서 권장.
 - **`--kv nvfp4` (성능 · 장문 VRAM 여유 우선)**: FWHT-256 Hadamard 회전 적용 4비트 KV. 토큰당 KV 용량 **-41%** (`11.8 → 7.0 KB/토큰`), `int8` 대비 Top-1 `-0.23%p` / KLD `+0.006`. 긴 컨텍스트(32K~256K+)나 VRAM이 빡빡한 모델(`Qwen3.8-FN`, `Qwen4-Q8`)에서 GPU 상주 전문가 비중을 유지하는 데 유리.
+
+---
+
+## `sm_86` 커널 퓨전 추가 이식 (`hc_read_ada` / `hc_fused_ada` / `mid_chain_ada`, 2026-12-14)
+
+- **참조 출처**: [`migk153/BasaltFit-Ampere`](https://github.com/migk153/BasaltFit-Ampere) (MIT License, `Basalt-RTX40` 기반 `sm_86`/`sm_89` 커널) 중 `v0.7.3`에 없는 TMA-free 퓨전 커널 3종을 선별 이식.
+- **이식 내역**:
+  1. **`hc_read_ada.cu`**: Verify 경로의 Hyper-Connection 읽기 3개 커널(`hc8_norm`/`down`/`up`)을 1개 persistent 커널로 퓨전 (`2048`/`2560` 양쪽 모델 대응, `n_tok > 8` 배치 시 `hc8_gr_read_multi` 8토큰 타일링으로 안전 폴백).
+  2. **`hc_fused_ada.cu`**: `Qwen3.8-FN` MTP 드래프터의 HC 읽기 + 라우터 + `q8_1` 양자화를 1개 커널로 퓨전.
+  3. **`mid_chain_ada.cu` + `gdn_unfused.cuh`**: GDN Recurrence 중간 체인(`q8_1` + `dense_tc` + `ab` + `conv_l2` + `step_norm` + `out`)을 `sm_86`용 1개 persistent 커널로 퓨전 (`mid_chain: device not covered` 경고 해소).
+  4. `src/models/qwen4exp/kernels/hc8_gr.cu` (`34f39534d`): `parallel >= 2` (`n_tok > 8`) 시 `MT=8` 단위 자동 타일링 버그 수정 포함.
+
+### 실측 비교 (`--reproducible`, `--gpu all --gpu-mode peer --kv int8 --ple-io direct --drafter mtp --spec 4`)
+| 모델 | 지표 | 이식 전 (OFF) | 이식 후 (ON) | 변화 | 비트 일치 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B-NVFP4-V1**<br>(한국어 LRU 코딩 192토큰) | **GPU 시간 (`wait for rings`)** | 13.76 ms/round | **12.86 ms/round** | **-6.6% (-0.91 ms)** | 정상 한국어 코드 |
+| | **Decode (`tg192`, 비고정 일반)** | 72.16 tok/s | **78.08 tok/s** | **+8.2%** | — |
+| **Qwen3.8-FN-NVFP4-DQ8**<br>(한국어 LRU 코딩 128토큰) | **GPU 시간 (`wait for rings`)** | 22.68 ms/round | **21.51 ms/round** | **-5.2% (-1.17 ms)** | **100% BITWISE MATCH** |
+| | **MTP 드래프팅 (`hc_fused_ada`)** | 1.98 ms/round | **1.87 ms/round** | **-5.2%** | — |
+| | **Decode (`tg128`)** | 31.41 tok/s | **32.37 tok/s** | **+3.1%** | — |

@@ -42,6 +42,7 @@ struct MidChainArgs {
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
+void mid_chain_ada_enable(bool on, bool z_dense_tc);
 void mid_chain_init();
 /// The current device and these arguments run the kernel (device, row count, projection types, alignment).
 bool mid_chain_supported(const MidChainArgs& a);
