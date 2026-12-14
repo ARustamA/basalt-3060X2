@@ -396,3 +396,17 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **Qwen4-35B-A3B-NVFP4-V2** (`auto dMTP/DFlash2`, `ctx=131K`) | **1× 3060** | **122.3 t/s** (`acc=75%`) | **122.3 t/s** (`acc=71%`) | **112.5 t/s** (`acc=67%`) | `11.2 GiB` / `1 MiB` |
 | **Qwen4-35B-A3B-NVFP4-V2** (`auto dMTP/DFlash2`, `ctx=32K`, 패치 전) | **2× 3060 `peer`** | **145.9 t/s** (`acc=73%`) | 110.5 t/s (`acc=61%`) | 108.9 t/s (`acc=66%`) | 100% VRAM hit |
 | **Qwen3.8-FN-NVFP4-DQ8** (`MTP`, `ctx=65K`) | **2× 3060 `peer`** | — | **54.3 t/s** (`acc=78%`) | **49.5 t/s** (`acc=70%`) | `9.8` / `10.7 GiB` |
+
+### 단일 GPU(1× 3060) `MAX_LEN` · `PARALLEL` 튜닝 가이드
+- `KV_RESIDENT=0` 설정 시 **`elastic KV`** 로 동작해 짧은 대화에서는 `~0.1 GiB`만 사용하고 나머지 VRAM을 전문가 캐시에 양보하며, 대화가 길어질 때만 탄력적으로 KV를 확장합니다.
+- **슬롯 1개 기준 `MAX_LEN`별 최대 KV VRAM 점유 (`Qwen4-35B-A3B`)**:
+  | `MAX_LEN` | `KV_CACHE=int8` (품질 우선) | `KV_CACHE=nvfp4` (장문·공간 우선) | 1× 3060 12GB 권장 |
+  | :--- | :---: | :---: | :--- |
+  | `131072` (128K) | 최대 `~1.5 GiB` | 최대 `~0.9 GiB` | 기본 권장 (속도·여유 최적) |
+  | `262144` (256K) | 최대 `~3.0 GiB` | 최대 `~1.8 GiB` | 가능 (`int8`/`nvfp4` 모두 OK, 단문 속도 저하 없음) |
+  | `524288` (512K) | 최대 `~6.0 GiB` | 최대 `~3.5 GiB` | `KV_CACHE=nvfp4` 또는 `KV_RESIDENT=32768` 병행 시 가능 |
+- **동시요청 (`PARALLEL`)**: 1장에서도 `PARALLEL=2` 이상 정상 기동 가능하나, (1) 최대 KV 상한이 `PARALLEL` 배수로 증가하고, (2) RAM 상주 전문가(53%)에 대한 CPU 미스가 동시 발생해 요청당 속도가 낮아집니다.
+- **용도별 추천 조합 (1× 3060)**:
+  - **개인 코딩 / 에이전트 1세션 (최고 속도)**: `MAX_LEN=131072`(또는 `262144`), `PARALLEL=1`, `KV_CACHE=int8`
+  - **초장문 컨텍스트 (256K~512K)**: `MAX_LEN=524288`, `PARALLEL=1`, `KV_CACHE=nvfp4` (또는 `KV_RESIDENT=32768`)
+  - **동시요청 2개 병행**: `MAX_LEN=131072`, `PARALLEL=2`, `KV_CACHE=nvfp4` *(동시요청 속도 유지가 중요하면 2× 3060 `peer` 모드 권장)*
