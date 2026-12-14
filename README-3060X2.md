@@ -377,3 +377,22 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **Qwen3.8-FN-NVFP4-DQ8**<br>(한국어 LRU 코딩 128토큰) | **GPU 시간 (`wait for rings`)** | 22.68 ms/round | **21.51 ms/round** | **-5.2% (-1.17 ms)** | **100% BITWISE MATCH** |
 | | **MTP 드래프팅 (`hc_fused_ada`)** | 1.98 ms/round | **1.87 ms/round** | **-5.2%** | — |
 | | **Decode (`tg128`)** | 31.41 tok/s | **32.37 tok/s** | **+3.1%** | — |
+
+---
+
+## RTX 3060 12GB 1장 (Single GPU) 실행 지원 및 V2 실측 (2026-12-14)
+
+- `docker-compose.yml`에 `GPUS` 환경변수(기본값 `0,1`) 및 단일 GPU 자동 분기(`GPU_MODE=single` 또는 단일 GPU 지정 시 `gpu-mode` / `gpu-share` / `peer-reserve-mib` 자동 제외)를 추가했습니다.
+- **단일 GPU 실행 예시**:
+  ```bash
+  cp .env-3060x1.example .env-3060x1
+  # .env-3060x1에 API_KEY 입력 후
+  docker compose --env-file .env-3060x1 up -d
+  ```
+
+### 실측 (`serve` 모드, `kv=int8`, `ple-io=direct`, `temperature=0`, `max_tokens=256`, `Qwen4-35B-A3B-NVFP4-V2` + 한글 `draft_vocab` + `MLfix v3.1`)
+| 모델 / 구성 | GPU | 영어 파이썬 코딩 | 한국어 파이썬 코딩 | 한국어 일반 대화 | VRAM (GPU 0 / GPU 1) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B-NVFP4-V2** (`auto dMTP/DFlash2`, `ctx=131K`) | **1× 3060** | **122.3 t/s** (`acc=75%`) | **122.3 t/s** (`acc=71%`) | **112.5 t/s** (`acc=67%`) | `11.2 GiB` / `1 MiB` |
+| **Qwen4-35B-A3B-NVFP4-V2** (`auto dMTP/DFlash2`, `ctx=32K`, 패치 전) | **2× 3060 `peer`** | **145.9 t/s** (`acc=73%`) | 110.5 t/s (`acc=61%`) | 108.9 t/s (`acc=66%`) | 100% VRAM hit |
+| **Qwen3.8-FN-NVFP4-DQ8** (`MTP`, `ctx=65K`) | **2× 3060 `peer`** | — | **54.3 t/s** (`acc=78%`) | **49.5 t/s** (`acc=70%`) | `9.8` / `10.7 GiB` |

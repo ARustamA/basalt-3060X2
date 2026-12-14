@@ -27,6 +27,7 @@ services:
       - API_KEY=${API_KEY:-}
       - MODEL=${MODEL:-Qwen3.8-FN-UD-Q4_K_XL}
       - MODEL_ALIAS=${MODEL_ALIAS:-qwen3.8-flash-next}
+      - GPUS=${GPUS:-0,1}
       - GPU_MODE=${GPU_MODE:-peer}
       - GPU_SHARE=${GPU_SHARE:-}
       - MAX_LEN=${MAX_LEN:-262144}
@@ -64,6 +65,7 @@ services:
         if not m.endswith(".basalt"):
             m += ".basalt"
         alias = env_clean("MODEL_ALIAS", "")
+        gpus = env_clean("GPUS", "0,1")
         gpu_mode = env_clean("GPU_MODE", "peer").lower()
         gpu_share = env_clean("GPU_SHARE", "")
         par = int(env_clean("PARALLEL", "2") or "2")
@@ -94,12 +96,20 @@ services:
         mdl["model"] = "/models/" + m
         if alias:
             mdl["alias"] = alias
-        if gpu_mode:
-            mdl["gpu-mode"] = gpu_mode
-        if gpu_share:
-            mdl["gpu-share"] = gpu_share
-        else:
+        is_single_gpu = ("," not in gpus and gpus.lower() != "all") or gpu_mode in ("", "single", "none", "off")
+        mdl["gpu"] = gpus
+        if is_single_gpu:
+            mdl.pop("gpu-mode", None)
             mdl.pop("gpu-share", None)
+            eng.pop("peer-reserve-mib", None)
+            gpu_mode_str = "single"
+        else:
+            mdl["gpu-mode"] = gpu_mode
+            if gpu_share:
+                mdl["gpu-share"] = gpu_share
+            else:
+                mdl.pop("gpu-share", None)
+            gpu_mode_str = gpu_mode
         mdl["max-context"] = max_len
         if kv_cache:
             mdl["kv"] = kv_cache
@@ -173,7 +183,7 @@ services:
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         print(
-            f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
+            f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
             f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",
