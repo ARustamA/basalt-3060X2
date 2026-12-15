@@ -410,3 +410,23 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
   - **개인 코딩 / 에이전트 1세션 (최고 속도)**: `MAX_LEN=131072`(또는 `262144`), `PARALLEL=1`, `KV_CACHE=int8`
   - **초장문 컨텍스트 (256K~512K)**: `MAX_LEN=524288`, `PARALLEL=1`, `KV_CACHE=nvfp4` (또는 `KV_RESIDENT=32768`)
   - **동시요청 2개 병행**: `MAX_LEN=131072`, `PARALLEL=2`, `KV_CACHE=nvfp4` *(동시요청 속도 유지가 중요하면 2× 3060 `peer` 모드 권장)*
+
+---
+
+## `DeepSeek-V4.1-Flash` STQ-Trellis (`PAIR1`) 구동 및 `AVX-512 VNNI` 가속 (2026-12-15)
+
+- **배경**: `i9-10920X` (Cascade Lake-X)는 `AVX-512F/BW/VL/DQ/VNNI`를 모두 지원하지만 `VBMI`만 없어, 기존 `cpu_avx512_ok()` 체크에서 `stq_pair_avx512.cpp`·`exl3_avx512.cpp`까지 `AVX2`로 폴백되고 있었습니다.
+- **최적화**: 두 파일 모두 실제 `VBMI` 명령어가 0개임을 `objdump`로 검증한 뒤, `CMakeLists.txt`에서 `_isa_avx512_vnni_flags`(비-VBMI)로 빌드하고 `exl3_cpu.cpp`를 `cpu_avx512_vnni_ok()`로 분기해 512-bit `vpdpwssd` (336개 ZMM 명령어)를 활성화했습니다.
+- **실행 예시** (2× RTX 3060 12GB `split` + 180 GB RAM, 0% SSD 스필):
+  ```bash
+  cp .env-deepseek41.example .env-deepseek41
+  # .env-deepseek41에 API_KEY 입력 후
+  docker compose --env-file .env-deepseek41 up -d
+  ```
+
+### 실측 비교 (`DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt`, `2× 3060 split`, `--kv fp8 --vision dynamic --draft-experts 32`, `temperature=0`, `max_tokens=256`)
+| 워크로드 | 기존 (`AVX2`) | **`AVX-512 VNNI` (`vpdpwssd`)** | 변화 |
+| :--- | :---: | :---: | :---: |
+| **영어 파이썬 LRU 코딩** | `18.6 t/s` (`pp=3.5s`) | **`20.5 t/s`** (`pp=3.1s`) | **+10.2%** (prefill -11.4%) |
+| **한국어 파이썬 LRU 코딩** | `19.2 t/s` (`pp=3.5s`) | **`21.4 t/s`** (`pp=3.0s`) | **+11.5%** (prefill -14.3%) |
+| **한국어 일반 대화** | `17.1 t/s` (`pp=3.3s`) | **`18.5 t/s`** (`pp=3.1s`) | **+8.2%** |
