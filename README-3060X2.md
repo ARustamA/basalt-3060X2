@@ -430,3 +430,8 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **영어 파이썬 LRU 코딩** | `18.6 t/s` (`pp=3.5s`) | **`20.5 t/s`** (`pp=3.1s`) | **+10.2%** (prefill -11.4%) |
 | **한국어 파이썬 LRU 코딩** | `19.2 t/s` (`pp=3.5s`) | **`21.4 t/s`** (`pp=3.0s`) | **+11.5%** (prefill -14.3%) |
 | **한국어 일반 대화** | `17.1 t/s` (`pp=3.3s`) | **`18.5 t/s`** (`pp=3.1s`) | **+8.2%** |
+
+### 치명적 버그 수정: `sm_86` DeepSeek-V4.1 `KV_CACHE=fp8` DSA 인덱서 복구 (2026-12-15)
+- **원인**: `src/models/deepseek41/kernels/attn_index.cu`에서 `CacheFormat::Fp8` 경로가 Blackwell(`sm_100+`) 전용 `mma16864_mxfp4` 텐서코어 커널(`idx_score_l2_tc_kernel` / `launch_idx_score_tc` / `run_level2_tc`)을 호출하고 있었으며, `sm_86`에서는 해당 PTX가 no-op으로 빠져 **모든 토큰의 DSA 인덱서 점수가 `0.0`**이 되는 버그가 있었습니다. 이로 인해 컨텍스트가 ~2,048토큰을 넘으면(예: 툴 스키마 포함 장문 프롬프트나 긴 `<think>`) 모델이 프롬프트를 잊고 환각/루프에 빠졌습니다.
+- **수정**: `idx_score_kernel<bool kFp4p>` 템플릿을 추가해 `BASALT_CUDA_CC < 100` 환경의 `CacheFormat::Fp8`에서 `rows::fp4p_values<8>`로 E2M1 + UE8M0 인덱서 키를 정확히 복원·내적하도록 수정했습니다 (`Level1`/`Level2`/`Full` 및 배치 프리필 모두 적용).
+- **검증**: RTX 3060(`sm_86`)에서 DeepSeek-V4.1 공식 패리티 테스트 **14종 전수 통과** (`ds41_attn_index_parity` FP8 `overlap 1.0000 / far-misses 0`, `ds41_prefill_index_parity` `0 / 24,576` 불일치, `ds41_attn_mqa_parity`, `ds41_prefill_attn_parity`, `ds41_cache_rows_parity`, `ds41_dspark_parity`, `stq_pair1_parity` AVX-512 VNNI bit-exact 등).

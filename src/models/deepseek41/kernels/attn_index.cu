@@ -371,8 +371,9 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
     return min(cap, (pos[n_tokens - 1] + 1) / ratio);
 }
 
-// score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
+// score[t][j] over j < n_comp for CacheFormat::Fp16 (kFp4p=false) and pre-Blackwell CacheFormat::Fp8 (kFp4p=true);
 // -inf where the row is not visible to the token or its block is not a candidate.
+template <bool kFp4p = false>
 __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                                  const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
                                  int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
@@ -398,23 +399,39 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
         float acc[kIdxHeads];
     #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
-        const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
-        for (int c = 0; c < kIdxDim / 8; ++c) {
-            float k[8];
-            const uint4 u = reinterpret_cast<const uint4*>(row)[c];
-            const __half2* hp = reinterpret_cast<const __half2*>(&u);
-    #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __half22float2(hp[i]);
-                k[2 * i] = f.x;
-                k[2 * i + 1] = f.y;
+        if constexpr (kFp4p) {
+            const uint32_t* row = reinterpret_cast<const uint32_t*>(ik + (size_t) j * kIdxRowBytes);
+            const uint32_t scales = row[kIdxDim / 8];
+            for (int c = 0; c < kIdxDim / 8; ++c) {
+                float k[8];
+                rows::fp4p_values<8>(row[c], (scales >> (8 * (c >> 2))) & 0xffu, k);
+        #pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    const float4 a = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8]);
+                    const float4 b = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8 + 4]);
+                    acc[h] += k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z +
+                              k[7] * b.w;
+                }
             }
-    #pragma unroll
-            for (int h = 0; h < kIdxHeads; ++h) {
-                const float4 a = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8]);
-                const float4 b = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8 + 4]);
-                acc[h] += k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z +
-                          k[7] * b.w;
+        } else {
+            const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
+            for (int c = 0; c < kIdxDim / 8; ++c) {
+                float k[8];
+                const uint4 u = reinterpret_cast<const uint4*>(row)[c];
+                const __half2* hp = reinterpret_cast<const __half2*>(&u);
+        #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(hp[i]);
+                    k[2 * i] = f.x;
+                    k[2 * i + 1] = f.y;
+                }
+        #pragma unroll
+                for (int h = 0; h < kIdxHeads; ++h) {
+                    const float4 a = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8]);
+                    const float4 b = *reinterpret_cast<const float4*>(&q[h * kIdxDim + c * 8 + 4]);
+                    acc[h] += k[0] * a.x + k[1] * a.y + k[2] * a.z + k[3] * a.w + k[4] * b.x + k[5] * b.y + k[6] * b.z +
+                              k[7] * b.w;
+                }
             }
         }
         float s = 0.f;
@@ -1908,11 +1925,12 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 100);
+    if (kHasMxFp4Tc && a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
-    if (a.format == CacheFormat::Fp8) {
+    if (kHasMxFp4Tc && a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
         if (n_tokens == 1) {
@@ -1934,9 +1952,15 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
             mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                         a.block_size, w.blk_ok);
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
-                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
-                                              w.scores);
+        if (a.format == CacheFormat::Fp8) {
+            idx_score_kernel<true><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                                        a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
+                                                        w.scores);
+        } else {
+            idx_score_kernel<false><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                                         a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
+                                                         w.scores);
+        }
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
@@ -2028,23 +2052,29 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
+    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 100);
+    if (kHasMxFp4Tc && a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
-    // the fp16 cache keeps idx_score_kernel
-    if (a.format == CacheFormat::Fp8) {
+    // the fp16 cache (and pre-Blackwell fp8 cache) keeps idx_score_kernel
+    if (kHasMxFp4Tc && a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int gy = (n_tokens + kTcTok - 1) / kTcTok;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? 2 * device_sms() : kTcScoreBlocks));
         launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+    } else if (a.format == CacheFormat::Fp8) {
+        dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
+        idx_score_kernel<true><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
+                                                    a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
+                                                    w_scale, w.scores);
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
-                                              a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
-                                              w_scale, w.scores);
+        idx_score_kernel<false><<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
+                                                     a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
+                                                     w_scale, w.scores);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
