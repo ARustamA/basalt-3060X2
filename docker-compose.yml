@@ -198,7 +198,7 @@ services:
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} "
-            f"max-context={max_len} kv={mdl.get(\"kv\", \"default\")} spec={spec_mode}(win={eng.get("spec", "default")}) "
+            f"max-context={max_len} kv={mdl.get("kv", "default")} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
             f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",
             flush=True,
