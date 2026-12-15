@@ -37,6 +37,7 @@ services:
       - SPEC=${SPEC:-MTP}
       - DRAFT_TOKENS=${DRAFT_TOKENS:-7}
       - DRAFTER=${DRAFTER:-}
+      - DRAFT_EXPERTS=${DRAFT_EXPERTS:-}
       - VISION=${VISION:-ON}
       - PLE_IO=${PLE_IO:-}
       - HANJA_FILTER=${HANJA_FILTER:-OFF}
@@ -75,6 +76,7 @@ services:
         spec_mode = env_clean("SPEC", "MTP").upper()
         draft_toks = int(env_clean("DRAFT_TOKENS", "7") or "0")
         drafter = env_clean("DRAFTER", "").lower()
+        draft_experts = env_clean("DRAFT_EXPERTS", "")
         vision_raw = env_clean("VISION", "ON").upper()
         ple_io = env_clean("PLE_IO", "").lower()
         hanja_raw = env_clean("HANJA_FILTER", "OFF").upper()
@@ -116,6 +118,7 @@ services:
 
         is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
         is_qwen4 = "qwen4" in m.lower()
+        is_deepseek = "deepseek" in m.lower()
         mdl.pop("parallel", None)
         mdl["max-running"] = par
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
@@ -125,7 +128,7 @@ services:
                 eng.pop(k, None)
         elif is_qwen4:
             eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
-        if (is_qwen_fn or is_qwen4) and ple_io in ("ram", "direct"):
+        if (is_qwen_fn or is_qwen4 or is_deepseek) and ple_io in ("ram", "direct"):
             eng["ple-io"] = ple_io
         if (is_qwen_fn or is_qwen4 or is_qwen_27b) and kv_res > 0:
             eng["kv-resident"] = kv_res
@@ -136,6 +139,10 @@ services:
             eng["drafter"] = drafter
         else:
             eng.pop("drafter", None)
+        if is_deepseek and draft_experts != "":
+            eng["draft-experts"] = int(draft_experts)
+        else:
+            eng.pop("draft-experts", None)
 
         if spec_mode in ("OFF", "NONE", "0", "FALSE"):
             eng["spec"] = 0
