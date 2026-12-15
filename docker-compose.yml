@@ -124,7 +124,10 @@ services:
             mdl.pop("kv", None)
 
         mdl.pop("parallel", None)
-        mdl["max-running"] = 1 if is_glm else par
+        if is_glm:
+            mdl.pop("max-running", None)
+        else:
+            mdl["max-running"] = par
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
         if not (is_qwen_fn or is_qwen4):
             # Drop qwen4exp-specific engine flags for other architectures
@@ -195,7 +198,7 @@ services:
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} "
-            f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
+            f"max-context={max_len} kv={mdl.get(\"kv\", \"default\")} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
             f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",
             flush=True,
