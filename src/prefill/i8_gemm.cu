@@ -94,15 +94,24 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 }
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
+// On sm_90+, one extra producer warp issues TMA copies through an mbarrier ring; on sm_80..sm_89, the WT x WR warps
+// issue cp.async copies themselves into the same 128-byte-swizzled ring.
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
 struct Cfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
-    static constexpr int NT = WT * WR * 32 + 32;
+    static constexpr int NC = WT * WR * 32;
+#if BASALT_CUDA_CC >= 90
+    static constexpr int NT = NC + 32;
+    static constexpr int BARS = (2 * ST + 1) * 8;   // the ring's barriers, then `landed`
+#else
+    static constexpr int NT = NC;
+    static constexpr int BARS = 0;
+#endif
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * BK;
     static constexpr int SCALES = (BT + BR) * 4;   // a tile's token scales, then its row scales
-    static constexpr int SMEM = ACT + WGT + (2 * ST + 1) * 8 + SCALES;   // the ring's barriers, then `landed`
+    static constexpr int SMEM = ACT + WGT + BARS + SCALES;
     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
@@ -119,6 +128,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -136,31 +146,135 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int 
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
 }
-__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
-}
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
-    asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
+    asm volatile("bar.sync 1, %0;" ::"n"(C::NC) : "memory");
+}
+#else
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_async16_zfill(void* dst, const void* src, bool valid) {
+    const int sz = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(sz) : "memory");
+}
+__device__ __forceinline__ void cp_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+#endif
+__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
 template <class C>
+__device__ __forceinline__ void gemm_epilogue(const Args& p, const int (&acc)[C::MT][C::MR][4], const float* sc_tok,
+                                              const float* sc_row, int si, int row0, int tok0, int lane, int wtk, int wrw,
+                                              bool skc, int split) {
+    const Seg sg = p.seg[si];
+    const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
+    // a token's 16-byte runs of columns: the quad transposes its pairs so a lane stores an 8-column group (BF16) or
+    // half of one (FP32) at once; every lane takes part, a token past the end stores nothing
+    const bool bf = p.epi == (int) Epilogue::StoreBF16;
+    const bool wide = !skc && p.part == nullptr && sg.wide;
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+            if (wide) {
+                // a token or row past the end takes a defined scale: its copy was skipped
+                const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
+                const int rw = row0 + wrw * C::WROW;
+                float2 v[C::MR];
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const float2 swv = rw + mr * 8 < sg.rows
+                                           ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                           : make_float2(0.0f, 0.0f);
+                    v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
+                }
+                static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
+                if (bf) {
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 4) {
+                        unsigned w[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
+                            w[i] = *reinterpret_cast<const unsigned*>(&b);
+                        }
+                        quad_transpose(w, q);
+                        const int r = rw + (j + q) * 8;
+                        if (tk >= p.ntok || r >= sg.rows) continue;
+                        *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
+                            make_uint4(w[0], w[1], w[2], w[3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < C::MR; j += 2) {
+                        const bool odd = (q & 1) != 0;
+                        const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
+                        const float2 got =
+                            make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
+                        const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
+                        const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
+                        if (tk >= p.ntok || r >= sg.rows) continue;
+                        *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
+                    }
+                }
+                continue;
+            }
+            if (tk >= p.ntok) continue;
+            if (skc) {   // the share's exact sums, added in any order (int32): i8_finish stores the total
+                int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const int r = row0 + wrw * C::WROW + mr * 8 + c2;
+                    if (r < sg.rows) {
+                        atomicAdd(prow + r, acc[mt][mr][2 * h]);
+                        atomicAdd(prow + r + 1, acc[mt][mr][2 * h + 1]);
+                    }
+                }
+                continue;
+            }
+            if (p.part != nullptr) {   // the split's exact sums; i8_finish adds the splits and scales them
+                int* prow = p.part + ((int64_t) split * p.ntok + tk) * p.part_ld + sg.part_off;
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const int r = row0 + wrw * C::WROW + mr * 8 + c2;
+                    if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                }
+                continue;
+            }
+            const float sa = sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8];
+#pragma unroll
+            for (int mr = 0; mr < C::MR; ++mr) {
+                const int r = row0 + wrw * C::WROW + mr * 8 + c2;
+                if (r >= sg.rows) continue;   // the segment's last tile past its rows
+                const float2 swv = *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2);
+                i8_store2(sg.dst, sg.ld, tk, r,
+                          make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)),
+                          p.epi);
+            }
+        }
+}
+
+template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
-    unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + C::ACT + C::WGT);
-    unsigned long long* empty = full + C::ST;
-    unsigned long long* landed = empty + C::ST;   // a tile's scales are in shared memory (one phase a tile)
-    float* sc_tok = reinterpret_cast<float*>(landed + 1);
-    float* sc_row = sc_tok + C::BT;
     // a piece: the stages [kt0, kt0 + kn) of one output tile. A tile CTA runs one piece (its tile, or its split's share of
     // it); a stream-K CTA runs its share of the sk units, a piece per tile the share touches
     struct Piece {
@@ -206,13 +320,21 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             u += kn;
         }
     };
+    const bool scaled = !skc && p.part == nullptr;
+    static_assert(C::MR % 2 == 0);
+#if __CUDA_ARCH__ >= 900
+    unsigned long long* full = reinterpret_cast<unsigned long long*>(raw + C::ACT + C::WGT);
+    unsigned long long* empty = full + C::ST;
+    unsigned long long* landed = empty + C::ST;   // a tile's scales are in shared memory (one phase a tile)
+    float* sc_tok = reinterpret_cast<float*>(landed + 1);
+    float* sc_row = sc_tok + C::BT;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < C::ST; ++s) {
             mb_init(full + s, 1);
             mb_init(empty + s, C::WT * C::WR);
         }
-        mb_init(landed, C::NT - 32);   // every consumer thread's copies
+        mb_init(landed, C::NC);   // every consumer thread's copies
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -235,11 +357,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
     // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
     const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
-    static_assert(C::MR % 2 == 0);
     int n = 0;
     // the epilogue applies the scales itself (not a split's or a stream-K share's sums): the consumer threads copy the
     // tile's token and row scales into shared memory by cp.async during its stages; the epilogue waits on `landed`
-    const bool scaled = !skc && p.part == nullptr;
     unsigned landed_phase = 0;
     for_pieces([&](const Piece& pc) {
         // The copy overwrites the last tile's scales, so every consumer must be past that tile's epilogue. At stage
@@ -257,7 +377,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             if (scaled && kt == copy_kt) {
                 const int rows = p.seg[pc.si].rows;
                 const float* row_scale = p.seg[pc.si].scale;
-                for (int i = tid; i < C::BT + C::BR; i += C::NT - 32) {
+                for (int i = tid; i < C::BT + C::BR; i += C::NC) {
                     if (i < C::BT) {
                         if (pc.tok0 + i < p.ntok) cp_async4(sc_tok + i, p.a_scale + pc.tok0 + i);
                     } else if (pc.row0 + i - C::BT < rows) {
@@ -299,94 +419,125 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_wait(landed, landed_phase);   // every consumer's copies are in
             landed_phase ^= 1u;
         }
-        const Seg sg = p.seg[pc.si];
-        const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
-        // a token's 16-byte runs of columns: the quad transposes its pairs so a lane stores an 8-column group (BF16) or
-        // half of one (FP32) at once; every lane takes part, a token past the end stores nothing
-        const bool bf = p.epi == (int) Epilogue::StoreBF16;
-        const bool wide = !skc && p.part == nullptr && sg.wide;
+        gemm_epilogue<C>(p, acc, sc_tok, sc_row, pc.si, pc.row0, pc.tok0, lane, wtk, wrw, skc, split);
+    });
+#else
+    // Ampere (sm_80..sm_89): every warp participates in cp.async into the 128-byte-swizzled ring and in mma_s8.
+    static_assert(C::ST == 2 || C::ST == 3, "sm_80 cp.async pipeline handles 2 or 3 stages");
+    constexpr int ROWS_PER_IT = C::NC / 8;
+    static_assert(C::NC % 8 == 0 && ROWS_PER_IT % 8 == 0 && C::BT % ROWS_PER_IT == 0 && C::BR % ROWS_PER_IT == 0);
+    float* sc_tok = reinterpret_cast<float*>(raw + C::ACT + C::WGT + C::BARS);
+    float* sc_row = sc_tok + C::BT;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    const int cp_col = (tid & 7) * 16, cp_r0 = tid >> 3;
+    const int cp_sw0 = cp_r0 * BK + (cp_col ^ ((cp_r0 & 7) << 4));
+    const int8_t* const act_g = reinterpret_cast<const int8_t*>(p.tm[0].w[0]);
+    const int64_t K = (int64_t) p.k_tiles * BK;
+    const int64_t row_step = (int64_t) ROWS_PER_IT * K;
+    int piece_idx = 0;
+    for_pieces([&](const Piece& pc) {
+        // Wait for every warp's epilogue (scales) and last-stage shared reads from the previous piece before refilling.
+        if (piece_idx++ > 0) __syncthreads();
+        const int8_t* const wt_g = reinterpret_cast<const int8_t*>(p.tm[1 + pc.si].w[0]);
+        const int sg_rows = p.seg[pc.si].rows;
+        const bool a_full = pc.tok0 + C::BT <= p.ntok;
+        const bool w_full = pc.row0 + C::BR <= sg_rows;
+        const int64_t k0_off = (int64_t) pc.kt0 * BK + cp_col;
+        const int8_t* const act_base = act_g + (int64_t) (pc.tok0 + cp_r0) * K + k0_off;
+        const int8_t* const wt_base = wt_g + (int64_t) (pc.row0 + cp_r0) * K + k0_off;
+        auto issue_stage = [&](int kt, int st) {
+            const int64_t kt_off = (int64_t) kt * BK;
+            unsigned char* const as = act + st * C::BT * BK + cp_sw0;
+            unsigned char* const ws = wt + st * C::BR * BK + cp_sw0;
+            const int8_t* const ap = act_base + kt_off;
+            const int8_t* const wp = wt_base + kt_off;
+            if (a_full) {
 #pragma unroll
-        for (int mt = 0; mt < C::MT; ++mt)
+                for (int it = 0; it < C::BT / ROWS_PER_IT; ++it)
+                    cp_async16(as + it * ROWS_PER_IT * BK, ap + it * row_step);
+            } else {
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
-                if (wide) {
-                    // a token or row past the end takes a defined scale: its copy was skipped
-                    const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
-                    const int rw = pc.row0 + wrw * C::WROW;
-                    float2 v[C::MR];
-#pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr) {
-                        const float2 swv = rw + mr * 8 < sg.rows
-                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
-                                               : make_float2(0.0f, 0.0f);
-                        v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
-                    }
-                    static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
-                    if (bf) {
-#pragma unroll
-                        for (int j = 0; j < C::MR; j += 4) {
-                            unsigned w[4];
-#pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
-                                w[i] = *reinterpret_cast<const unsigned*>(&b);
-                            }
-                            quad_transpose(w, q);
-                            const int r = rw + (j + q) * 8;
-                            if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r) =
-                                make_uint4(w[0], w[1], w[2], w[3]);
-                        }
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < C::MR; j += 2) {
-                            const bool odd = (q & 1) != 0;
-                            const float2 v0 = v[j], v1 = v[j + 1], send = odd ? v0 : v1;
-                            const float2 got =
-                                make_float2(__shfl_xor_sync(0xffffffffu, send.x, 1), __shfl_xor_sync(0xffffffffu, send.y, 1));
-                            const float4 o = odd ? make_float4(got.x, got.y, v1.x, v1.y) : make_float4(v0.x, v0.y, got.x, got.y);
-                            const int r = rw + (j + odd) * 8 + 4 * (q >> 1);
-                            if (tk >= p.ntok || r >= sg.rows) continue;
-                            *reinterpret_cast<float4*>(static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r) = o;
-                        }
-                    }
-                    continue;
-                }
-                if (tk >= p.ntok) continue;
-                if (skc) {   // the share's exact sums, added in any order (int32): i8_finish stores the total
-                    int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
-#pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr) {
-                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
-                        if (r < sg.rows) {
-                            atomicAdd(prow + r, acc[mt][mr][2 * h]);
-                            atomicAdd(prow + r + 1, acc[mt][mr][2 * h + 1]);
-                        }
-                    }
-                    continue;
-                }
-                if (p.part != nullptr) {   // the split's exact sums; i8_finish adds the splits and scales them
-                    int* prow = p.part + ((int64_t) split * p.ntok + tk) * p.part_ld + sg.part_off;
-#pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr) {
-                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
-                        if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
-                    }
-                    continue;
-                }
-                const float sa = sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8];
-#pragma unroll
-                for (int mr = 0; mr < C::MR; ++mr) {
-                    const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
-                    if (r >= sg.rows) continue;   // the segment's last tile past its rows
-                    const float2 swv = *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2);
-                    i8_store2(sg.dst, sg.ld, tk, r,
-                              make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)),
-                              p.epi);
+                for (int it = 0; it < C::BT / ROWS_PER_IT; ++it) {
+                    const bool ok = pc.tok0 + cp_r0 + it * ROWS_PER_IT < p.ntok;
+                    cp_async16_zfill(as + it * ROWS_PER_IT * BK, ok ? (ap + it * row_step) : act_g, ok);
                 }
             }
+            if (w_full) {
+#pragma unroll
+                for (int it = 0; it < C::BR / ROWS_PER_IT; ++it)
+                    cp_async16(ws + it * ROWS_PER_IT * BK, wp + it * row_step);
+            } else {
+#pragma unroll
+                for (int it = 0; it < C::BR / ROWS_PER_IT; ++it) {
+                    const bool ok = pc.row0 + cp_r0 + it * ROWS_PER_IT < sg_rows;
+                    cp_async16_zfill(ws + it * ROWS_PER_IT * BK, ok ? (wp + it * row_step) : wt_g, ok);
+                }
+            }
+        };
+        // Issue the piece's scales in the same cp.async group as stage 0 so they land before the first barrier.
+        if (scaled) {
+            const float* row_scale = p.seg[pc.si].scale;
+            for (int i = tid; i < C::BT + C::BR; i += C::NC) {
+                if (i < C::BT) {
+                    if (pc.tok0 + i < p.ntok) cp_async4(sc_tok + i, p.a_scale + pc.tok0 + i);
+                } else if (pc.row0 + i - C::BT < sg_rows) {
+                    cp_async4(sc_row + (i - C::BT), row_scale + pc.row0 + i - C::BT);
+                }
+            }
+        }
+        issue_stage(0, 0);
+        cp_commit();
+        if constexpr (C::ST == 3) {
+            if (pc.kn > 1) {
+                issue_stage(1, 1);
+                cp_commit();
+            }
+        }
+        int acc[C::MT][C::MR][4] = {};
+        for (int kt = 0; kt < pc.kn; ++kt) {
+            const int st = (C::ST == 2) ? (kt & 1) : (kt % C::ST);
+            if constexpr (C::ST == 2) {
+                cp_wait<0>();
+            } else {
+                if (kt + 1 < pc.kn) cp_wait<1>();
+                else cp_wait<0>();
+            }
+            __syncthreads();
+            const unsigned char* as = act + st * C::BT * BK;
+            const unsigned char* ws = wt + st * C::BR * BK;
+            unsigned af[2][C::MT][4], bf[2][C::MR][2];
+            auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+                    ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+                for (int mr = 0; mr < C::MR; mr += 2)
+                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+            };
+            // Start the first ldmatrix wave immediately so cp.async issue hides inside its shared-memory latency.
+            load(0, af[0], bf[0]);
+            if (kt + C::ST - 1 < pc.kn) {
+                const int nst = (C::ST == 2) ? (st ^ 1) : ((kt + C::ST - 1) % C::ST);
+                issue_stage(kt + C::ST - 1, nst);
+                cp_commit();
+            }
+#pragma unroll
+            for (int ks = 0; ks < BK / 32; ++ks) {
+                const int slot = ks & 1;
+                if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr)
+                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                               bf[slot][mr][1]);
+            }
+        }
+        gemm_epilogue<C>(p, acc, sc_tok, sc_row, pc.si, pc.row0, pc.tok0, lane, wtk, wrw, skc, split);
     });
+#endif
 #else
     (void) p;
 #endif
@@ -496,6 +647,7 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+#if BASALT_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -525,6 +677,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     }
     std::memcpy(out, &m, sizeof m);
 }
+#endif
 
 int sm_count() {
     static std::atomic<int> n{0};
@@ -610,11 +763,19 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         raised[dev].store(true, std::memory_order_release);
     }
     Args p{};
+#if BASALT_CUDA_CC >= 90
     tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+#else
+    p.tm[0].w[0] = (unsigned long long) (uintptr_t) act;
+#endif
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
+#if BASALT_CUDA_CC >= 90
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+#else
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+#endif
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles, nullptr, p.part_ld, wide_stores(s, epi)};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
@@ -812,7 +973,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
-#if BASALT_CUDA_CC < 90
+#if BASALT_CUDA_CC < 80
     {
         const float* a_sc = plane_scales(const_cast<void*>(act), tokens, w_cols);
         const size_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;

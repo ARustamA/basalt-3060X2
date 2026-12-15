@@ -23,7 +23,11 @@ namespace {
 
 constexpr int kRowsPerBlock = 128;
 constexpr int kKTile = 128;                         // values per pipeline stage
+#if BASALT_CUDA_CC >= 90
 constexpr int kStages = 4;
+#else
+constexpr int kStages = 2;                          // 38 KiB/CTA on sm_80..89 so 2 CTAs/SM fit in 100 KiB shared memory
+#endif
 constexpr int kACodeBytes = kTileTokens * kKTile / 2;   // 4096
 constexpr int kAScaleBytes = kTileTokens * kKTile / 16; // 512
 constexpr int kAStage = kACodeBytes + kAScaleBytes;     // 4608
@@ -50,9 +54,12 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
+// Fast bitwise-exact UE4M3 (7-bit unsigned, bit 7 ignored) -> FP16x2 without sm_89 FP8 convert emulation.
 __device__ __forceinline__ unsigned ue4m3_to_f16x2(unsigned byte) {
-    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (byte & 0x7Fu), __NV_E4M3);
-    return (unsigned) h.x | ((unsigned) h.x << 16);
+    const unsigned u = byte & 0x7Fu;
+    unsigned h = u >= 8u ? ((u + 64u) << 7) : ((__byte_perm(0x1e1c1800u, 0x23222120u, u) & 0xFFu) << 8);
+    if (u == 0x7Fu) h = 0x7E00u;
+    return h | (h << 16);
 }
 __device__ __forceinline__ unsigned hmul2_bits(unsigned a, unsigned b) {
     __half2 ha = *reinterpret_cast<const __half2*>(&a);
@@ -60,15 +67,23 @@ __device__ __forceinline__ unsigned hmul2_bits(unsigned a, unsigned b) {
     __half2 hc = __hmul2(ha, hb);
     return *reinterpret_cast<const unsigned*>(&hc);
 }
+// Decode 8 packed E2M1 nibbles -> 4 scaled FP16x2 registers via PRMT register LUT (zero local/constant LUT loads).
 __device__ __forceinline__ void e2m1x8_to_f16x2_scaled(unsigned w, unsigned sc_h2, unsigned (&d)[4]) {
-    constexpr uint16_t kMag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const unsigned b = (w >> (8 * i)) & 0xFFu;
-        const unsigned lo = ((b & 8u) << 12) | kMag[b & 7u];
-        const unsigned hi = (((b >> 4) & 8u) << 12) | kMag[(b >> 4) & 7u];
-        d[i] = hmul2_bits(lo | (hi << 16), sc_h2);
-    }
+    constexpr unsigned kLutLo = 0x3e3c3800u;   // FP16 high bytes for mags 0..3: 0x00, 0x38, 0x3c, 0x3e
+    constexpr unsigned kLutHi = 0x46444240u;   // FP16 high bytes for mags 4..7: 0x40, 0x42, 0x44, 0x46
+    const unsigned wh = w >> 16;
+    const unsigned m_lo = __byte_perm(kLutLo, kLutHi, w & 0x7777u);
+    const unsigned m_hi = __byte_perm(kLutLo, kLutHi, wh & 0x7777u);
+    d[0] = hmul2_bits(__byte_perm(0u, m_lo, 0x5040u) | ((w & 0x0008u) << 12) | ((w & 0x0080u) << 24), sc_h2);
+    d[1] = hmul2_bits(__byte_perm(0u, m_lo, 0x7060u) | ((w & 0x0800u) << 4)  | ((w & 0x8000u) << 16), sc_h2);
+    d[2] = hmul2_bits(__byte_perm(0u, m_hi, 0x5040u) | ((wh & 0x0008u) << 12) | ((wh & 0x0080u) << 24), sc_h2);
+    d[3] = hmul2_bits(__byte_perm(0u, m_hi, 0x7060u) | ((wh & 0x0800u) << 4)  | ((wh & 0x8000u) << 16), sc_h2);
+}
+__device__ __forceinline__ void mma_f16_f32(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
+                                            unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
@@ -90,22 +105,82 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
     e2m1x8_to_f16x2_scaled(a[0], ue4m3_to_f16x2((sfa0_w >> sh0) & 0xFFu), a0d);
     e2m1x8_to_f16x2_scaled(a[1], ue4m3_to_f16x2((sfa1_w >> sh0) & 0xFFu), a1d);
     e2m1x8_to_f16x2_scaled(b0,   ue4m3_to_f16x2((sfb    >> sh0) & 0xFFu), b0d);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0d[0]), "r"(a1d[0]), "r"(a0d[1]), "r"(a1d[1]), "r"(b0d[0]), "r"(b0d[1]));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0d[2]), "r"(a1d[2]), "r"(a0d[3]), "r"(a1d[3]), "r"(b0d[2]), "r"(b0d[3]));
+    mma_f16_f32(c, a0d[0], a1d[0], a0d[1], a1d[1], b0d[0], b0d[1]);
+    mma_f16_f32(c, a0d[2], a1d[2], a0d[3], a1d[3], b0d[2], b0d[3]);
     unsigned a2d[4], a3d[4], b1d[4];
     e2m1x8_to_f16x2_scaled(a[2], ue4m3_to_f16x2((sfa0_w >> sh1) & 0xFFu), a2d);
     e2m1x8_to_f16x2_scaled(a[3], ue4m3_to_f16x2((sfa1_w >> sh1) & 0xFFu), a3d);
     e2m1x8_to_f16x2_scaled(b1,   ue4m3_to_f16x2((sfb    >> sh1) & 0xFFu), b1d);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a2d[0]), "r"(a3d[0]), "r"(a2d[1]), "r"(a3d[1]), "r"(b1d[0]), "r"(b1d[1]));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a2d[2]), "r"(a3d[2]), "r"(a2d[3]), "r"(a3d[3]), "r"(b1d[2]), "r"(b1d[3]));
+    mma_f16_f32(c, a2d[0], a3d[0], a2d[1], a3d[1], b1d[0], b1d[1]);
+    mma_f16_f32(c, a2d[2], a3d[2], a2d[3], a3d[3], b1d[2], b1d[3]);
+#endif
+}
+
+// 4 x NR outer-product step over K=64: on sm_100+ calls native mma_fp4 directly; on sm_80..sm_89 hoists
+// E2M1/UE4M3 dequantization and scale shuffles out of the 4 x NR loop (4x..6x fewer decodes, zero spills).
+template <int NR>
+__device__ __forceinline__ void mma_fp4_tile(float (&acc)[4][NR][4], const unsigned (&af)[4][4],
+                                             const unsigned (&b0)[NR], const unsigned (&b1)[NR],
+                                             const unsigned (&asc)[4], const unsigned (&sb)[NR]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+        for (int r = 0; r < NR; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+#else
+    const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
+    const int sh0 = 8 * (tig >> 1);
+    const int sh1 = 8 * (2 + (tig >> 1));
+    unsigned sfa0[4], sfa1[4];
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        sfa0[mt] = __shfl_sync(0xffffffffu, asc[mt], (group << 2) | 0);
+        sfa1[mt] = __shfl_sync(0xffffffffu, asc[mt], (group << 2) | 1);
+    }
+    // Process B in chunks of up to 4 rows so NR=8 (gemm_kernel_256) minimizes register pressure.
+    constexpr int kChunk = NR > 4 ? 4 : NR;
+    // Half 0 (k = 0..31): decode each B row once per chunk, reuse across all 4 A m-tiles.
+    {
+#pragma unroll
+        for (int r0 = 0; r0 < NR; r0 += kChunk) {
+            unsigned bd[kChunk][4];
+#pragma unroll
+            for (int r = 0; r < kChunk; ++r)
+                e2m1x8_to_f16x2_scaled(b0[r0 + r], ue4m3_to_f16x2((sb[r0 + r] >> sh0) & 0xFFu), bd[r]);
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                unsigned a0d[4], a1d[4];
+                e2m1x8_to_f16x2_scaled(af[mt][0], ue4m3_to_f16x2((sfa0[mt] >> sh0) & 0xFFu), a0d);
+                e2m1x8_to_f16x2_scaled(af[mt][1], ue4m3_to_f16x2((sfa1[mt] >> sh0) & 0xFFu), a1d);
+#pragma unroll
+                for (int r = 0; r < kChunk; ++r) {
+                    mma_f16_f32(acc[mt][r0 + r], a0d[0], a1d[0], a0d[1], a1d[1], bd[r][0], bd[r][1]);
+                    mma_f16_f32(acc[mt][r0 + r], a0d[2], a1d[2], a0d[3], a1d[3], bd[r][2], bd[r][3]);
+                }
+            }
+        }
+    }
+    // Half 1 (k = 32..63): same, keeping register live ranges disjoint from Half 0.
+    {
+#pragma unroll
+        for (int r0 = 0; r0 < NR; r0 += kChunk) {
+            unsigned bd[kChunk][4];
+#pragma unroll
+            for (int r = 0; r < kChunk; ++r)
+                e2m1x8_to_f16x2_scaled(b1[r0 + r], ue4m3_to_f16x2((sb[r0 + r] >> sh1) & 0xFFu), bd[r]);
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                unsigned a2d[4], a3d[4];
+                e2m1x8_to_f16x2_scaled(af[mt][2], ue4m3_to_f16x2((sfa0[mt] >> sh1) & 0xFFu), a2d);
+                e2m1x8_to_f16x2_scaled(af[mt][3], ue4m3_to_f16x2((sfa1[mt] >> sh1) & 0xFFu), a3d);
+#pragma unroll
+                for (int r = 0; r < kChunk; ++r) {
+                    mma_f16_f32(acc[mt][r0 + r], a2d[0], a3d[0], a2d[1], a3d[1], bd[r][0], bd[r][1]);
+                    mma_f16_f32(acc[mt][r0 + r], a2d[2], a3d[2], a2d[3], a3d[3], bd[r][2], bd[r][3]);
+                }
+            }
+        }
+    }
 #endif
 }
 
@@ -602,7 +677,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 // TWO (FLAT only): the activations are two terms a row (quantize's TWO planes: 2 * w_cols values), each weight k-tile
 // used for both.
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false>
-__global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+__global__ __launch_bounds__(kThreads, (BASALT_CUDA_CC < 90 && !TWO) ? 2 : 1) void gemm_kernel(const GemmArgs a) {
     constexpr int TM = TWO ? 2 : 1, NS = stages<TM>();
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -706,10 +781,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                                 smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                     asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
                 }
-#pragma unroll
-                for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                    for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+                mma_fp4_tile<4>(acc, af, b0, b1, asc, sb);
             }
         }
     }
@@ -885,7 +957,11 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             const int stage = kt & 1;
             const uint8_t* as0 = smem + stage * 2 * kBlockTiles * kAStage + warp_m * kAStage;
             const uint8_t* bs = smem + 2 * 2 * kBlockTiles * kAStage + stage * kBStage256;
+#if BASALT_CUDA_CC >= 90
 #pragma unroll
+#else
+#pragma unroll 1
+#endif
             for (int s = 0; s < 2; ++s) {
                 if (s == 1 && kt == nkt - 1 && (a.w_cols & (kKTile - 1))) break;   // a half last k-tile
                 unsigned b0[8], b1[8], sb[8];
@@ -910,10 +986,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                                     smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                         asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
                     }
-#pragma unroll
-                    for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                        for (int r = 0; r < 8; ++r) mma_fp4(acc[mt][r], af[mt], b0[r], b1[r], asc[mt], sb[r]);
+                    mma_fp4_tile<8>(acc, af, b0, b1, asc, sb);
                 }
             }
         }
@@ -993,7 +1066,7 @@ struct BatchGemmArgs {
 };
 
 template <bool GATHER, bool SWIGLU>
-__global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemmArgs a) {
+__global__ __launch_bounds__(kThreads, BASALT_CUDA_CC >= 90 ? 1 : 2) void batch_gemm_kernel(const BatchGemmArgs a) {
     constexpr int TM = 1, NS = stages<TM>();
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
     const int y = b0 + (int) blockIdx.y;
@@ -1090,10 +1163,7 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                             smem_addr(as + row * 64 + swz(row, s * 32 + a_col)));
                 asc[mt] = *(const uint32_t*) (as + kACodeBytes + (mt * 16 + sfa_row) * 8 + 4 * s);
             }
-#pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
-#pragma unroll
-                for (int r = 0; r < 4; ++r) mma_fp4(acc[mt][r], af[mt], b0r[r], b1r[r], asc[mt], sb[r]);
+            mma_fp4_tile<4>(acc, af, b0r, b1r, asc, sb);
         }
     }
     cp_wait<0>();
