@@ -475,3 +475,21 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **장문 니들 (7.8K~8.6K tok)** | `pp=341 t/s`, `tg=17.7 t/s` | **`pp=637 t/s`**, **`tg=22.2 t/s`** (`acc=92%`, `dl=3.1`) | 프리필 **+86.8%**, JSON 니들 100% 정확 |
 | **비전 (`64×64` 빨간 PNG)** | 지원 (`dynamic`) | **통과 (`빨간색입니다.`, `1.29s`, `17.7 t/s`)** | `vision_mode=dynamic` 정상 |
 | **BF16 대비 공식 정밀도** | `KLD 0.1518` / `Top-1 88.56%` | `KLD 0.2779` / `Top-1 83.88%` | `1214` 최신 체크포인트 + 초경량 1.75bpw |
+
+---
+
+## PR #1 통합: `sm_86` INT8 TC `i8_gemm` + FP4 프리필 최적화 + `dense_tc_pair` (`@0pavel1`, 2026-12-16)
+
+- **주요 변경** ([PR #1](https://github.com/giocom/basalt-3060X2/pull/1)):
+  - `src/prefill/i8_gemm.cu`: `sm_80..sm_89` 스칼라 `__dp4a` 폴백을 `cp.async` + `ldmatrix.x4` + `mma.sync.aligned.m16n8k32.s8` INT8 Tensor Core GEMM으로 교체 (`611.8 ms`, 150+ 케이스 `0 differ`).
+  - `src/prefill/moe_fp4.cu`: 레지스터 `PRMT` E2M1 LUT, 4명령 비트정확 `UE4M3→FP16`, `mma_fp4_tile` 외적 호이스팅, `kStages=2` (2-CTA/SM) 적용 — 기존 코드와 **비트 해시 100% 동일**(`H 98c79c69ecbdd54f`, `layer b30346a1a537f9bd`), `18.7~19.5 TFLOP/s` 달성.
+  - `src/models/qwen4exp/kernels/dense_tc.cu`, `dense_sk_q8.cu`: `sm_80..sm_89` `cp.async` 기반 `dense_tc_pair` 및 wide-window `dense_sk`/`dense_sk_q8` 활성화 (`dense_tc_parity --pair-only` 47/47 PASS).
+  - `tools/patch_ru_draft_vocab.py`: 키릴 문자(러시아어) 18,580토큰 `mtp/draft_vocab` 패치 도구 추가.
+
+### 실측 비교 (`Qwen4-35B-A3B-NVFP4-V2.basalt`, `2× RTX 3060 12GB peer`, `--kv int8 --max-context 131072`, `basalt-bench -p 16384 -t conv,struct,prose --seed 7 -r 2`)
+| 항목 | 적용 전 (`sm86-rtx3060`) | **PR #1 적용 후** | 변화 |
+| :--- | :---: | :---: | :---: |
+| **`pp16384` (16,676 tok)** | `880 t/s` | **`3,308 ± 456 t/s`** (warm **`3,631 t/s`**) | **3.76× 가속 (+276%, warm 4.13×)** |
+| **`tg conv`** | `115 t/s` | **`116 ± 7 t/s`** (`acc 68.6%`, `dl 2.39`) | +0.9% |
+| **`tg struct`** | `234 t/s` | **`230 ± 2 t/s`** (`acc 94.5%`, `dl 6.85`) | 동등 |
+| **`tg prose`** | `94 t/s` | **`95 ± 2 t/s`** (`acc 60.8%`, `dl 1.69`) | +1.1% |
