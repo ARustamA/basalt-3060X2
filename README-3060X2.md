@@ -448,3 +448,30 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
   # .env-glm53에 API_KEY 입력 후
   docker compose --env-file .env-glm53 up -d
   ```
+
+---
+
+## `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` 구동 (`.basalt v3` + `sm_86` BF16/MXFP8 DSpark 지원, 2026-12-16)
+
+- **패치 내역** (`fda47fb52`):
+  - **`.basalt` 포맷 v3 리더 백포트**: `upstream/main` (`a51126722`, multi-part `.basalt v3`)을 C++ 엔진(`src/core/model_file.cpp`)과 Python 서버(`tools/model_file.py`)에 통합해 `1214` 릴리즈 포맷을 지원합니다.
+  - **`sm_86` BF16/MXFP8 DSpark 드래프터 커널 추가**: `1214` 릴리즈의 DSpark 드래프터(`fc.weight`, BF16/MXFP8) 디코드를 위해 `src/kernels/cuda/mx_mma.cuh`·`native_mmvq_mx.cu` (`__CUDA_ARCH__ >= 800` 호환)를 통합했습니다.
+  - **2× RTX 3060 12GB 최적 모드**: `peer` 모드는 Dense(6.4 GiB)+DSpark(2.4 GiB)가 GPU 0(12GB)을 가득 채워 KV 풀 공간이 부족하므로, **`split` 모드** (`layers 0..19` GPU 0 + `20..39 + head` GPU 1)가 최적입니다.
+- **실행 예시** (2× RTX 3060 12GB `split` + 160 GB+ RAM, 0% SSD 스필, 비전 ON):
+  ```bash
+  cp .env-deepseek41-1214.example .env-deepseek41-1214
+  # .env-deepseek41-1214에 API_KEY 입력 후
+  docker compose --env-file .env-deepseek41-1214 up -d
+  ```
+
+### 실측 비교 (`1214-UD-IQ1_M` vs `1017-STQ-FullLoopCoda`, `2× 3060 split`, `--kv fp8 --vision dynamic --draft-experts 32`, `temperature=0`)
+| 항목 | `1017-STQ-FullLoopCoda` (`2.14 bpw`) | **`1214-UD-IQ1_M` (`~1.75 bpw`)** | 비고 |
+| :--- | :---: | :---: | :--- |
+| **디스크 / 로드 크기** | `278.7 GiB` / `145.6 GiB` (`57.0s`) | **`242.1 GiB` / `131.9 GiB` (`53.2s`)** | RAM **-12.9 GiB**, SSD 스필 `0%` |
+| **VRAM / RAM 배치** | `cuda0 6.1G` / `cuda1 3.5G` / `RAM 136.0G` | **`cuda0 5.5G` / `cuda1 3.3G` / `RAM 123.1G`** | VRAM 캐시 히트율 `57~81%` |
+| **영어 파이썬 LRU (`tg=256`)** | `20.5 t/s` (`pp=3.1s`) | **`22.5 t/s`** (`pp=2.1s`, `acc=87%`, `dl=3.1`) | 디코드 **+9.8%**, 프리필 **-32%** |
+| **한국어 파이썬 LRU (`tg=256`)** | `21.4 t/s` (`pp=3.0s`) | **`18.7 t/s`** (`pp=2.2s`, `acc=37%`, `dl=1.8`) | 프리필 **-27%** (`hit=75.9%`) |
+| **한국어 일반 대화 (`tg=256`)** | `18.5 t/s` (`pp=3.1s`) | **`19.1 t/s`** (`pp=2.0s`, `acc=51%`, `dl=1.4`) | 디코드 **+3.2%**, 프리필 **-35%** (`hit=81.1%`) |
+| **장문 니들 (7.8K~8.6K tok)** | `pp=341 t/s`, `tg=17.7 t/s` | **`pp=637 t/s`**, **`tg=22.2 t/s`** (`acc=92%`, `dl=3.1`) | 프리필 **+86.8%**, JSON 니들 100% 정확 |
+| **비전 (`64×64` 빨간 PNG)** | 지원 (`dynamic`) | **통과 (`빨간색입니다.`, `1.29s`, `17.7 t/s`)** | `vision_mode=dynamic` 정상 |
+| **BF16 대비 공식 정밀도** | `KLD 0.1518` / `Top-1 88.56%` | `KLD 0.2779` / `Top-1 83.88%` | `1214` 최신 체크포인트 + 초경량 1.75bpw |
