@@ -279,7 +279,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     reserve_ = reserve.beside_homes;
     modules_ = reserve.modules;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
-    if (homes_.main == 0 && per_layer_ < s_.top_k) {
+    const int min_copies = (cap_per_layer_ >= 0) ? s_.top_k : 1;
+    if (homes_.main == 0 && per_layer_ < min_copies) {
         // A card cap below one token's pick count is not tight memory, it is a configuration that cannot run: with
         // nothing resident on the card, every picked expert lands in a card copy, so `top_k` copies per layer are the
         // floor whatever the machine has.
@@ -290,6 +291,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         else
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
+    }
+    if (homes_.main == 0 && per_layer_ < s_.top_k) {
+        basalt::log::info(s_.area.c_str(),
+                          "tight VRAM: opening %lld copies/layer on main card (< top_k=%d; peer/CPU handle overflow)",
+                          (long long) per_layer_, s_.top_k);
     }
     if (!open_base(per_layer_, err)) return false;
     res_.assign((size_t) n_layers_ * n_expert_, -1);

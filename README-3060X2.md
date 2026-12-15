@@ -435,3 +435,16 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 - **원인**: `src/models/deepseek41/kernels/attn_index.cu`에서 `CacheFormat::Fp8` 경로가 Blackwell(`sm_100+`) 전용 `mma16864_mxfp4` 텐서코어 커널(`idx_score_l2_tc_kernel` / `launch_idx_score_tc` / `run_level2_tc`)을 호출하고 있었으며, `sm_86`에서는 해당 PTX가 no-op으로 빠져 **모든 토큰의 DSA 인덱서 점수가 `0.0`**이 되는 버그가 있었습니다. 이로 인해 컨텍스트가 ~2,048토큰을 넘으면(예: 툴 스키마 포함 장문 프롬프트나 긴 `<think>`) 모델이 프롬프트를 잊고 환각/루프에 빠졌습니다.
 - **수정**: `idx_score_kernel<bool kFp4p>` 템플릿을 추가해 `BASALT_CUDA_CC < 100` 환경의 `CacheFormat::Fp8`에서 `rows::fp4p_values<8>`로 E2M1 + UE8M0 인덱서 키를 정확히 복원·내적하도록 수정했습니다 (`Level1`/`Level2`/`Full` 및 배치 프리필 모두 적용).
 - **검증**: RTX 3060(`sm_86`)에서 DeepSeek-V4.1 공식 패리티 테스트 **14종 전수 통과** (`ds41_attn_index_parity` FP8 `overlap 1.0000 / far-misses 0`, `ds41_prefill_index_parity` `0 / 24,576` 불일치, `ds41_attn_mqa_parity`, `ds41_prefill_attn_parity`, `ds41_cache_rows_parity`, `ds41_dspark_parity`, `stq_pair1_parity` AVX-512 VNNI bit-exact 등).
+
+---
+
+## `GLM-5.3-Flash-Uncensored-NVFP4` 구동 + 비전(`--vision dynamic`) & `EXL3` 지원 (2026-12-15)
+
+- **패치 통합**: `genevera/basalt` (`glm5next-vision-exl3`)의 3개 커밋(`c74ba7217`, `2f9704c5a`, `729a6322b`)을 반영해 `glm5next` 아키텍처의 **CUDA 비전 인코더(`vision.cu`)**, **EXL3 전문가**, **NVFP4 peer GPU 프리필 스케일**을 모두 `sm_86`에 통합했습니다.
+- **12GB RTX 3060 전용 수정 (`src/core/expert_tier.cpp`)**: `GLM-5.3-Flash NVFP4` (`170.6 GiB`, `top_k=8`)는 Dense 5.2 GiB + 버퍼 1.6 GiB를 제외하면 12GB 메인 카드에 레이어당 8개 미만(`~6~7개`)의 복사 슬롯만 들어가 기존 `per_layer_ < top_k` 하한에서 기동이 거부되던 문제를, 자동 사이징 시 `per_layer_ >= 1`을 허용하고 오버플로는 피어 GPU·CPU가 처리하도록 개선했습니다.
+- **실행 예시** (2× RTX 3060 12GB `peer` + 180 GB RAM, 0% SSD 스필, 비전 ON):
+  ```bash
+  cp .env-glm53.example .env-glm53
+  # .env-glm53에 API_KEY 입력 후
+  docker compose --env-file .env-glm53 up -d
+  ```

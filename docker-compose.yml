@@ -113,14 +113,18 @@ services:
                 mdl.pop("gpu-share", None)
             gpu_mode_str = gpu_mode
         mdl["max-context"] = max_len
-        if kv_cache:
-            mdl["kv"] = kv_cache
-
         is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
         is_qwen4 = "qwen4" in m.lower()
         is_deepseek = "deepseek" in m.lower()
+        is_glm = "glm" in m.lower()
+
+        if kv_cache and kv_cache not in ("auto", "default") and not is_glm:
+            mdl["kv"] = kv_cache
+        else:
+            mdl.pop("kv", None)
+
         mdl.pop("parallel", None)
-        mdl["max-running"] = par
+        mdl["max-running"] = 1 if is_glm else par
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
         if not (is_qwen_fn or is_qwen4):
             # Drop qwen4exp-specific engine flags for other architectures
