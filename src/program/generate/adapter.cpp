@@ -395,7 +395,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
     basalt::core::ModelFile model_file;
     {
         std::string merr;
-        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
+        if (!model_file.open(o.model, merr, true) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
             return fatal_start_error("--model: " + merr);
     }
     o.native_shards = {o.model};
