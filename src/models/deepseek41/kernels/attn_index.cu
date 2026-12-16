@@ -473,24 +473,20 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
-// Decode 8 packed E2M1 nibbles -> 4 unscaled FP16x2 registers via PRMT register LUT (exact in FP16, zero scales).
-__device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&d)[4]) {
-    constexpr uint32_t kLutLo = 0x3e3c3800u;   // FP16 high bytes for mags 0..3: 0x00, 0x38, 0x3c, 0x3e
-    constexpr uint32_t kLutHi = 0x46444240u;   // FP16 high bytes for mags 4..7: 0x40, 0x42, 0x44, 0x46
-    const uint32_t wh = w >> 16;
-    const uint32_t m_lo = __byte_perm(kLutLo, kLutHi, w & 0x7777u);
-    const uint32_t m_hi = __byte_perm(kLutLo, kLutHi, wh & 0x7777u);
-    d[0] = __byte_perm(0u, m_lo, 0x5040u) | ((w & 0x0008u) << 12) | ((w & 0x0080u) << 24);
-    d[1] = __byte_perm(0u, m_lo, 0x7060u) | ((w & 0x0800u) << 4)  | ((w & 0x8000u) << 16);
-    d[2] = __byte_perm(0u, m_hi, 0x5040u) | ((wh & 0x0008u) << 12) | ((wh & 0x0080u) << 24);
-    d[3] = __byte_perm(0u, m_hi, 0x7060u) | ((wh & 0x0800u) << 4)  | ((wh & 0x8000u) << 16);
+// Decode 4 packed E2M1 nibbles -> 4 exact signed int8 values (2 * E2M1 in [-12, +12]) via PRMT + LOP3.
+__device__ __forceinline__ uint32_t e2m1x4_to_s8x4(uint32_t w4) {
+    const uint32_t sel = w4 & 0x7777u;
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    const uint32_t msk = __byte_perm(0u, 0xffffffffu, (w4 >> 1) & 0x4444u);
+    return (pos & ~msk) | (neg & msk);
 }
 
-__device__ __forceinline__ void mma16816_f16_f32(float c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                                 uint32_t b0, uint32_t b1) {
+__device__ __forceinline__ void mma16832_s8_s32(int c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
     (void) c; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
@@ -538,10 +534,11 @@ __device__ __forceinline__ void score_mxfp4_tiles(float (&acc)[N][4], const uint
     const uint32_t sfa1_r1 = __shfl_sync(0xffffffffu, sfa1, (group << 2) | 1);
     const uint32_t a_lo[4] = {a0[0], a0[2], a1[0], a1[2]};
     const uint32_t a_hi[4] = {a0[1], a0[3], a1[1], a1[3]};
-    const float sa0_arr[4] = {rows::ue8m0_value(sfa0_r0 & 0xffu), rows::ue8m0_value((sfa0_r0 >> 8) & 0xffu),
-                              rows::ue8m0_value(sfa1_r0 & 0xffu), rows::ue8m0_value((sfa1_r0 >> 8) & 0xffu)};
-    const float sa1_arr[4] = {rows::ue8m0_value(sfa0_r1 & 0xffu), rows::ue8m0_value((sfa0_r1 >> 8) & 0xffu),
-                              rows::ue8m0_value(sfa1_r1 & 0xffu), rows::ue8m0_value((sfa1_r1 >> 8) & 0xffu)};
+    // Factor 0.25f accounts for scaling both A and B E2M1 codes by 2 into exact signed int8.
+    const float sa0_arr[4] = {0.25f * rows::ue8m0_value(sfa0_r0 & 0xffu), 0.25f * rows::ue8m0_value((sfa0_r0 >> 8) & 0xffu),
+                              0.25f * rows::ue8m0_value(sfa1_r0 & 0xffu), 0.25f * rows::ue8m0_value((sfa1_r0 >> 8) & 0xffu)};
+    const float sa1_arr[4] = {0.25f * rows::ue8m0_value(sfa0_r1 & 0xffu), 0.25f * rows::ue8m0_value((sfa0_r1 >> 8) & 0xffu),
+                              0.25f * rows::ue8m0_value(sfa1_r1 & 0xffu), 0.25f * rows::ue8m0_value((sfa1_r1 >> 8) & 0xffu)};
     uint32_t sfb0[N], sfb1[N];
 #pragma unroll
     for (int n = 0; n < N; ++n) {
@@ -551,24 +548,25 @@ __device__ __forceinline__ void score_mxfp4_tiles(float (&acc)[N][4], const uint
     }
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        uint32_t ad0[4], ad1[4];
-        e2m1x8_to_f16x2(a_lo[s], ad0);
-        e2m1x8_to_f16x2(a_hi[s], ad1);
+        const uint32_t ad0_lo = e2m1x4_to_s8x4(a_lo[s]);
+        const uint32_t ad0_hi = e2m1x4_to_s8x4(a_lo[s] >> 16);
+        const uint32_t ad1_lo = e2m1x4_to_s8x4(a_hi[s]);
+        const uint32_t ad1_hi = e2m1x4_to_s8x4(a_hi[s] >> 16);
         const float sa0 = sa0_arr[s];
         const float sa1 = sa1_arr[s];
 #pragma unroll
         for (int n = 0; n < N; ++n) {
-            uint32_t bd[4];
-            e2m1x8_to_f16x2(Bcur[(n_base + n * 8 + group) * kIdxRowWords + s * 4 + tig], bd);
+            const uint32_t bw = Bcur[(n_base + n * 8 + group) * kIdxRowWords + s * 4 + tig];
+            const uint32_t bd_lo = e2m1x4_to_s8x4(bw);
+            const uint32_t bd_hi = e2m1x4_to_s8x4(bw >> 16);
             const float sb0 = rows::ue8m0_value((sfb0[n] >> (s * 8)) & 0xffu);
             const float sb1 = rows::ue8m0_value((sfb1[n] >> (s * 8)) & 0xffu);
-            float p[4] = {0.f, 0.f, 0.f, 0.f};
-            mma16816_f16_f32(p, ad0[0], ad1[0], ad0[1], ad1[1], bd[0], bd[1]);
-            mma16816_f16_f32(p, ad0[2], ad1[2], ad0[3], ad1[3], bd[2], bd[3]);
-            acc[n][0] = fmaf(p[0], sa0 * sb0, acc[n][0]);
-            acc[n][1] = fmaf(p[1], sa0 * sb1, acc[n][1]);
-            acc[n][2] = fmaf(p[2], sa1 * sb0, acc[n][2]);
-            acc[n][3] = fmaf(p[3], sa1 * sb1, acc[n][3]);
+            int p[4] = {0, 0, 0, 0};
+            mma16832_s8_s32(p, ad0_lo, ad1_lo, ad0_hi, ad1_hi, bd_lo, bd_hi);
+            acc[n][0] = fmaf((float) p[0], sa0 * sb0, acc[n][0]);
+            acc[n][1] = fmaf((float) p[1], sa0 * sb1, acc[n][1]);
+            acc[n][2] = fmaf((float) p[2], sa1 * sb0, acc[n][2]);
+            acc[n][3] = fmaf((float) p[3], sa1 * sb1, acc[n][3]);
         }
     }
 #else

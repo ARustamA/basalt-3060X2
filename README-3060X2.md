@@ -516,3 +516,17 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **한국어 파이썬 LRU (`tg=256`)** | `18.7 t/s` (`16.03s`) | **`24.0 t/s`** (`12.95s`, `dl=2.7`) | **+28.3%** |
 | **한국어 일반 대화 (`tg=256`)** | `19.1 t/s` (`15.57s`) | **`19.6 t/s`** (`15.15s`, `hit=80.7%`) | **+2.6%** |
 | **장문 7.8K 니들 (`tg=108`)** | `22.2 t/s` (`pp=637 t/s`) | **`22.7~24.0 t/s`** (`pp=636 t/s`, JSON 100%) | **+2.3~8.1%** (98K DSA 2.5~4.3×↑) |
+
+---
+
+## `DeepSeek-V4.1-Flash` 추가 최적화: `INT8 TC` DSA 인덱서 + 무손실 `BF16` 라우터 압축 (2026-12-16)
+
+1. **DSA 인덱서 `FP16 TC → INT8 Tensor Core` 업그레이드 (`src/models/deepseek41/kernels/attn_index.cu`)**:
+   - E2M1 값(`×2 → [-12, +12]` 정확한 `int8`)을 `PRMT + LOP3` 4명령으로 디코드해 **`mma.sync.aligned.m16n8k32.s8`** (RTX 3060 102 TOPS, `K=32`당 MMA 2회→1회, 레지스터 절반)로 연산하고 `0.25f * sa * sb`를 결합해 100% 비트 일치 가속.
+   - `ds41_attn_index_parity` & `ds41_prefill_index_parity` 전수 PASS (`0 / 24,576` 불일치):
+     - 98K(`n=98304`, `T=6`): `Level2` `880 → 205.3 (FP16) → 197.8 us` (**4.45×**), `Full` `1,164 → 440.5 → 409.2 us` (**2.85×**), `Level1` `1,193 → 483.8 → 452.5 us` (**2.64×**).
+     - `indexer_select_batch Level1 T=1024`: `8,180 → 6,790 → 6,586 us` (**-1.59 ms/레이어**).
+2. **무손실 라우터 `F32 → BF16` 압축 (`model.hpp`, `model.cpp`, `session.cpp`, `prefill.cpp`, `router_parity.cpp`)**:
+   - 로드 시 40개 `ffn_gate_inp.weight` 행렬의 하위 16비트가 모두 0(원본 BF16)인지 전수 검사해 무손실인 경우 `Conv::Bf16High`로 BF16(`type 30`) 저장, 기존 `type 30` 라우터의 불필요한 F32 확장도 제거(**VRAM `150 MiB` 절약 = RTX 3060 카드당 `75 MiB` 확보**).
+   - `session.cpp`/`prefill.cpp`에서 `router_bf16` / `bf16_rows_dot` 디스패치 (`ds41_router_parity` **bitwise identical** PASS):
+     - `router T=1`: `28.87 → 18.77 us` (**1.54×**), `T=4`: `35.28 → 23.93 us` (**1.47×**), `T=6`: `40.92 → 30.71 us` (**1.33×**), 프리필 `T=1024`: `866.05 → 606.99 us` (**1.43×**).

@@ -69,11 +69,21 @@ int tensor_layer(const std::string& name) {
     return i < name.size() && name[i] == '.' && i > 4 ? l : -1;
 }
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+bool f32_tensor_is_bf16_exact(int fd, uint64_t off, uint64_t bytes) {
+    if (bytes == 0 || (bytes & 3u) != 0) return false;
+    constexpr uint64_t kChunk = 1ull << 20;
+    std::vector<uint32_t> buf((size_t) std::min<uint64_t>(bytes, kChunk) / 4);
+    uint64_t done = 0;
+    while (done < bytes) {
+        const uint64_t n = std::min<uint64_t>(bytes - done, kChunk);
+        if (!platform::pread_all(fd, buf.data(), (size_t) n, off + done)) return false;
+        const size_t cnt = (size_t) (n / 4);
+        for (size_t i = 0; i < cnt; ++i) {
+            if ((buf[i] & 0xFFFFu) != 0u) return false;
+        }
+        done += n;
+    }
+    return true;
 }
 
 /// The device bytes of the layer's window ring and compressed caches at `positions` (ops_kernels.cpp's allocations).
@@ -115,6 +125,35 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 
 }  // namespace
 
+void DsModel::probe_bf16_routers() {
+    bf16_routers_.clear();
+    int total_r = 0, bf16_r = 0;
+    uint64_t saved = 0;
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name.find("ffn_gate_inp.weight") == std::string::npos) continue;
+        ++total_r;
+        if (t.type == 30) {
+            bf16_routers_.insert(name);
+            ++bf16_r;
+            saved += t.bytes;   // avoids widening to F32
+        } else if (t.type == 0 && f32_tensor_is_bf16_exact(embd_fd_, t.offset, t.bytes)) {
+            bf16_routers_.insert(name);
+            ++bf16_r;
+            saved += t.bytes / 2;
+        }
+    }
+    if (bf16_r > 0) {
+        basalt::log::info("basalt deepseek41", "routers: %d/%d stored as lossless BF16 (saved %.1f MiB VRAM)",
+                          bf16_r, total_r, (double) saved / (1024.0 * 1024.0));
+    }
+}
+
+uint64_t DsModel::dev_bytes_of(const std::string& name, const TensorRef& t) const {
+    if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    if (bf16_routers_.count(name)) return t.type == 0 ? t.bytes / 2 : t.bytes;
+    return t.bytes;
+}
+
 DsModel::~DsModel() {
     for (auto& [name, t] : dev_) {
         if (!t.ptr) continue;
@@ -135,11 +174,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
+        // Lossless BF16 router storage (keeps native BF16 or shrinks exact BF16-in-F32 via Conv::Bf16High).
+        const bool shrink_bf16 = t.type == 0 && bf16_routers_.count(name) != 0;
+        if (shrink_bf16) {
+            d.type = 30;
+            d.bytes = t.bytes / 2;
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = tensor_layer(name);
@@ -155,7 +194,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         it.bytes = t.bytes;
         it.dev = d.ptr;
         it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+        it.conv = shrink_bf16 ? core::Conv::Bf16High : core::Conv::Copy;
         plan.add(it);
         total += d.bytes;
         dev_.emplace(name, std::move(d));
@@ -456,7 +495,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (tensor_layer(name) == l) bytes += dev_bytes_of(name, t);
         bytes += layer_cache_bytes(g, l, want, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -466,7 +505,7 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     uint64_t card0_side = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            head_side += tensor_dev_bytes(name, t);
+            head_side += dev_bytes_of(name, t);
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
     if (req_ && req_->draft && !pack_.dspark.empty()) {
@@ -703,6 +742,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    probe_bf16_routers();
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

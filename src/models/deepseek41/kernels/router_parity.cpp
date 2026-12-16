@@ -376,6 +376,47 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // ---- Lossless BF16 router parity (bit-exact vs F32 when low 16 bits == 0) and speed vs F32
+    {
+        std::vector<float> gf((size_t) NE * ND);
+        std::vector<uint16_t> gb((size_t) NE * ND);
+        for (size_t i = 0; i < gf.size(); ++i) {
+            uint32_t bits;
+            std::memcpy(&bits, &gate_h[i], 4);
+            bits &= 0xFFFF0000u;
+            std::memcpy(&gf[i], &bits, 4);
+            gb[i] = (uint16_t) (bits >> 16);
+        }
+        Dev<float> dgf(gf);
+        Dev<uint16_t> dgb(gb);
+        const int Tb = 68;
+        Dev<float> dx(std::vector<float>(x_h.begin(), x_h.begin() + (size_t) Tb * ND));
+        Dev<float> dl_f((size_t) Tb * NE), dl_b((size_t) Tb * NE), dw_f((size_t) Tb * K), dw_b((size_t) Tb * K);
+        Dev<int32_t> di_f((size_t) Tb * K), di_b((size_t) Tb * K);
+        router(dx.p, dgf.p, bias.p, Tb, a, dl_f.p, di_f.p, dw_f.p, nullptr);
+        router_bf16(dx.p, dgb.p, bias.p, Tb, a, dl_b.p, di_b.p, dw_b.p, nullptr);
+        const auto lf = dl_f.down(), lb = dl_b.down();
+        const auto idf = di_f.down(), idb = di_b.down();
+        const auto wf = dw_f.down(), wb = dw_b.down();
+        const bool bit_exact = (lf == lb && idf == idb && wf == wb);
+        std::printf("router_bf16 vs router (exact BF16-in-F32, T=%d): %s\n", Tb, bit_exact ? "bitwise identical" : "DIFFER");
+        v.expect(bit_exact, "router_bf16 bitwise parity");
+
+        for (int T : {1, 4, 6}) {
+            const double us_f = bench_stream_us([&](void* st) { router(dx.p, dgf.p, bias.p, T, a, dl_f.p, di_f.p, dw_f.p, st); });
+            const double us_b = bench_stream_us([&](void* st) { router_bf16(dx.p, dgb.p, bias.p, T, a, dl_b.p, di_b.p, dw_b.p, st); });
+            char nf[64], nb[64];
+            std::snprintf(nf, sizeof nf, "router_f32  T=%d", T);
+            std::snprintf(nb, sizeof nb, "router_bf16 T=%d", T);
+            bench_line(nf, us_f, (double) NE * ND * 4 + (double) T * ND * 4);
+            bench_line(nb, us_b, (double) NE * ND * 2 + (double) T * ND * 4);
+        }
+        Dev<float> dxp(randn((size_t) 1024 * ND, 21)), dlp((size_t) 1024 * NE);
+        const double us_pf = bench_stream_us([&](void* st) { basalt::kernels::f32_rows_dot(dxp.p, dgf.p, dlp.p, 1024, NE, ND, st); });
+        const double us_pb = bench_stream_us([&](void* st) { basalt::kernels::bf16_rows_dot(dxp.p, dgb.p, dlp.p, 1024, NE, ND, st); });
+        bench_line("f32_rows_dot  T=1024", us_pf, (double) NE * ND * 4 + 1024.0 * ND * 4);
+        bench_line("bf16_rows_dot T=1024", us_pb, (double) NE * ND * 2 + 1024.0 * ND * 4);
+    }
     std::printf(v.failures ? "router_parity: FAILED\n" : "router_parity: ok\n");
     return v.failures ? 1 : 0;
 }

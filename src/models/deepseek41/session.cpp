@@ -1838,7 +1838,10 @@ private:
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
         ops_->stage_rows(T, normed_, row_st_);
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+        if (const DevTensor* rg = m_.tensor(il, "ffn_gate_inp.weight"); rg && rg->type == 30)
+            router_bf16(normed_, static_cast<const uint16_t*>(rg->ptr), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+        else
+            router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st);
@@ -2101,7 +2104,10 @@ private:
                 ra.held = lossy_->held_tabs(il);
                 ra.prior = lossy_->route_prior();
             }
-            router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+            if (const DevTensor* rg = m_.tensor(il, "ffn_gate_inp.weight"); rg && rg->type == 30)
+                router_bf16(normed_, static_cast<const uint16_t*>(rg->ptr), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+            else
+                router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
             if (lossy_ && lossy_->route_tail_skip() > 0)
                 kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                          lossy_->route_counts(), st);
