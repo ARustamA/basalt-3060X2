@@ -188,6 +188,12 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
 }
 
 double device_h2d_gbps(int ordinal) {
+    // The timed rate does not change in a run: probe once per card.
+    static std::atomic<double> cached[64];
+    if (ordinal >= 0 && ordinal < 64) {
+        const double rate = cached[ordinal].load(std::memory_order_relaxed);
+        if (rate > 0.0) return rate;
+    }
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
@@ -225,6 +231,7 @@ double device_h2d_gbps(int ordinal) {
     if (host) cudaFreeHost(host);
     cudaGetLastError();
     cudaSetDevice(prev);
+    if (best > 0.0 && ordinal >= 0 && ordinal < 64) cached[ordinal].store(best, std::memory_order_relaxed);
     return best;
 }
 
@@ -275,6 +282,8 @@ DeviceInfo device_info(int ordinal) {
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+        const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
+        if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted(),

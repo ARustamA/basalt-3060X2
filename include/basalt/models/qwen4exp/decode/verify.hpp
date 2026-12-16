@@ -27,6 +27,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -156,8 +157,6 @@ public:
     void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
-    /// Before init: the window's main stream outranks other streams' kernels (a prompt read running beside the windows).
-    void set_main_priority(bool high) { main_high_ = high; }
     /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
     /// per layer.  Before init.
     void set_peer(PeerExperts* peer) { peer_ = peer; }
@@ -194,13 +193,14 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
-    /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
-    /// cache before the verifier sets aside for it.  0 without output.weight.
-    static uint64_t arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
-                                int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) after an `init` with this
-    /// session and `max_t`.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t);
+    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
+    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
+    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+    static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
+                                int64_t max_cells, int max_t);
+    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
+    /// rows with `k` routed experts a token.
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
@@ -315,7 +315,7 @@ public:
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
-    /// and `final_R` are the last stage's.
+    /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
@@ -501,8 +501,6 @@ public:
     bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
     /// The user pointer next_stage()'s pool calls get.
     void* next_user() const { return next_user_; }
-    /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
-    const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
@@ -518,7 +516,6 @@ public:
 
 private:
     struct WindowRecorder;
-    bool main_high_ = false;
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
@@ -526,11 +523,11 @@ private:
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
-    static int plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t);
+    static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
-    void size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t);
-    // lays the arena out from `base` (null: counts only); its bytes
-    uint64_t carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t);
+    void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
+    // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }
@@ -720,6 +717,8 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    NativeHead::Form head_form_;   // head_'s form, which the arena's layout reads (no head: none of its buffers)
+    bool head_on_ = false;
     int max_t_ = 0;
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
@@ -738,7 +737,8 @@ private:
     cudaStream_t ring_hi_ = nullptr;   // the MoE ring's stream at the greatest priority
     cudaEvent_t ev_ring_ = nullptr, ev_ring_join_ = nullptr;
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
-    cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
+    cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
+    cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
@@ -945,8 +945,6 @@ static_assert(Verifier::batch_graph_bucket(65, 256) == 80 && Verifier::batch_gra
 static_assert(Verifier::batch_graph_bucket(65, 70) == 70 && Verifier::batch_graph_count(16) == 16);
 static_assert(Verifier::batch_graph_count(64) == 36 && Verifier::batch_graph_count(128) == 40 && Verifier::batch_graph_count(256) == 48);
 
-/// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.
-bool hc8_table_has(const std::string& name, int rows, int cols);
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.

@@ -10,10 +10,10 @@
 | :--- | :--- |
 | **GPU** | NVIDIA GeForce RTX 3060 12GB × 2 (`sm_86`, 각 28 SM, 99 KiB opt-in shared memory, 총 24 GiB VRAM) |
 | **CPU** | Intel Core i9-10920X (Cascade Lake, AVX-512 F/DQ/BW/VL/VNNI 지원, AVX-512 VBMI 미지원) |
-| **RAM** | 125 GiB |
+| **RAM** | 182 GiB (기존 125 GiB에서 증설) |
 | **CUDA / Driver** | CUDA 13.0.88 / Driver 615.71.09 |
 | **OS / Container** | Ubuntu + Docker (`nvidia-container-toolkit`, `CUDA 13.0.3` 베이스 이미지) |
-| **업스트림 베이스 버전** | [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.7.3`** (`v0.7.3-12-g56240e428`, 머지 커밋 `bee86e185`) |
+| **업스트림 베이스 버전** | [`jesdga95/basalt`](https://github.com/jesdga95/basalt) **`v0.8.0`** (`bb70ebecd`) |
 
 ---
 
@@ -555,3 +555,23 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **한국어 일반 대화 (`tg=256`)** | `19.6 t/s` (`hit=80.7%`) | **`19.2 t/s`** (`hit=78.2%`) | 거의 동등 |
 | **장문 7.8K 니들 (`pp=7,808`)** | `pp=636 t/s`, `tg=22.7~24.0 t/s` | **`pp=605 t/s`**, **`tg=21.0 t/s`** (`dl=3.1`) | JSON 니들 100% 정확 추출 |
 | **비전 (`64×64` 빨간 PNG)** | `17.7 t/s` (`1.29s`) | **`20.6 t/s`** (`1.43s`, `#FF0000` 빨간색 인식) | `vision_mode=dynamic` 정상 |
+
+---
+
+## `jesdga95/basalt v0.8.0` 업스트림 업그레이드 및 검증 (2026-12-16)
+
+- **업스트림 베이스 업그레이드**: `v0.7.3` → 공식 **`v0.8.0`** (`bb70ebecd`)으로 업그레이드하면서 기존 `sm_86` / Cascade Lake-X 최적화(PR #1 `i8_gemm`+`moe_fp4`+`dense_tc_pair`, `hc_fused_ada`/`hc_read_ada`/`mid_chain_ada`, DeepSeek-V4.1 `sm_86` INT8 TC DSA 인덱서, 무손실 BF16 라우터, non-VBMI AVX-512 `IQ1_M`/`STQ`/`EXL3`, GLM-5.3 비전/12GB 티어, `uv` 기반 Dockerfile)를 전부 이식했습니다.
+- **`v0.8.0` 주요 신규 기능**: 분할 팩(`.basalt` v3) 정식 지원, DeepSeek-V4.1 레이어별 가중 GPU 엑스퍼트 배치·비축출 단일 미스 패치(#2422)·PeerShare 프리필(#2746), `--kv-pool full|N`, `--gpu-plan`, `--max-loaded-models N`, OpenAPI 3.1(`/openapi.json`, `/docs`), 웹 콘솔 한국어 UI(#2515) 및 Stats 탭, `basalt doctor` / `basalt config check`.
+- **패리티 테스트 (6/6 PASS)**: `iq_avx512_test`, `ds41_attn_index_parity`, `ds41_prefill_index_parity`, `ds41_router_parity`, `ds41_dspark_parity`, `dense_tc_parity` 전수 비트 일치 통과.
+
+### `v0.8.0` 실측 벤치마크 (`basalt:sm86`, `2× RTX 3060 12GB`)
+| 모델 / 구성 | 항목 | `v0.7.3` 풀 최적화 | **`v0.8.0` 풀 최적화** | 비고 |
+| :--- | :--- | :---: | :---: | :--- |
+| **`DeepSeek-V4.1-Flash-1214-UD-IQ1_M`** (`2× 3060 split`, `kv=fp8`, `draft-experts=32`, `temp=0`) | 로딩 시간 | `60.4s` | **`53.9s ~ 54.3s`** | 0% SSD 스필, GPU0 `27~38` / GPU1 `34~47` 레이어 가중 배치 |
+| ″ | 영문 코딩 LRU (`tg=256`) | `24.7 t/s` (`pp 2.2s`) | **`25.1 t/s`** (`pp 1.8s`, `acc 92%`) | 실사용 장문 생성 `28.6~29.3 t/s` 관측 |
+| ″ | 한국어 코딩 LRU (`tg=256`) | `24.0 t/s` (`pp 2.1s`) | **`23.1 t/s`** (`pp 1.8s`) | TTFT `-0.3s` 단축 |
+| ″ | 한국어 일반 대화 (`tg=256`) | `19.2 t/s` (`hit 79.5%`) | **`19.1 t/s`** (`hit 81.8%`) | 캐시 히트율 `+2.3%p` |
+| ″ | 7.6K 장문 니들 (`pp=7,615`) | `pp 628 t/s` (`12.5s`) | **`pp 670 t/s` (`11.4s`)** | 프리필 **+6.7%**, JSON 정확 추출 |
+| ″ | 비전 (`64×64` 빨강 PNG) | `19.4 t/s` (`hit 66.8%`) | **`22.5 t/s`** (`hit 74.8%`) | **+16.0%** |
+| **`Qwen4-35B-A3B-NVFP4-V2`** (단일 RTX 3060 `.env-3060x1`, `kv=int8`, `ple-io=ram`) | 로딩 / 단문 디코드 | `20.9s` / `~90 t/s` | **`18.2s` / `103.5 t/s`** | `acc=73%`, `dl=3.6`, `ttft=0.3s` |
+| ″ | 30.4K 장문 프리필 (`pp=30,387`) | — | **`3,536 t/s`** (`8.6s`) | PR #1 `sm_86` `i8_gemm`+`moe_fp4` 가속 정상 |
