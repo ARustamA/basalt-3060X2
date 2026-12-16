@@ -575,3 +575,15 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | ″ | 비전 (`64×64` 빨강 PNG) | `19.4 t/s` (`hit 66.8%`) | **`22.5 t/s`** (`hit 74.8%`) | **+16.0%** |
 | **`Qwen4-35B-A3B-NVFP4-V2`** (단일 RTX 3060 `.env-3060x1`, `kv=int8`, `ple-io=ram`) | 로딩 / 단문 디코드 | `20.9s` / `~90 t/s` | **`18.2s` / `103.5 t/s`** | `acc=73%`, `dl=3.6`, `ttft=0.3s` |
 | ″ | 30.4K 장문 프리필 (`pp=30,387`) | — | **`3,536 t/s`** (`8.6s`) | PR #1 `sm_86` `i8_gemm`+`moe_fp4` 가속 정상 |
+
+### PR #2 (`@0pavel1`) `sm_86` 디코드 최적화 반영 및 실측 (2026-12-17)
+- **내용**:
+  1. `expert_tile.cuh` / `moe_tile.cu`: NVFP4 `CHUNK=256` (`16B cp.async.cg`) 및 `LSmallGu` 2-CTA 점유율(`ROWS=128, NS=2`, `45 KB SMEM`, `217 → 331 GB/s`).
+  2. `verify.hpp` / `execution.cpp` / `lifecycle.cpp`: `ple_early` NVMe `gather_batch` 백그라운드 I/O 스레드 중첩 + 에러 경로(`release_from`, `commit_early`) 명시적 `ple_async_join` 보강.
+  3. `nvfp4_avx2_rows.inc`: AVX-2 YMM 스필 제거 및 `kAbsFp4` LUT 적용.
+- **패리티 검증**: `moe_ffn_parity` (`ok`), `peer_tile_parity` (`all ok`), `nvfp4_cpu_rows_test` (`22/22 + native PASS`).
+- **실측 비교 (`Qwen4-35B-A3B-NVFP4-V2`, 단일 RTX 3060, `--kv int8 --ple-io ram --max-context 16384 --seed 42`)**:
+  - `tg conv`: `105.9 → 111.4 t/s` (**+5.2%**)
+  - `tg struct` (7,230 tok): `218.6 → 225.7 t/s` (**+3.2%**)
+  - `tg prose` (1,200 tok): `91.4 → 92.8 t/s` (**+1.5%**)
+  - `pp4096`: `3,264 → 3,269 t/s`

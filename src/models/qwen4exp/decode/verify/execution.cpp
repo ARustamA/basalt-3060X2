@@ -149,6 +149,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     std::atomic_thread_fence(std::memory_order_seq_cst);
     auto release_from = [](Verifier* first, Verifier* stop) {
         for (Verifier* s = first; s != stop; s = s->next_) {
+            std::string ple_e;
+            (void) s->ple_async_join(ple_e);
             s->release_gpu_waits(5000);
             (void) s->peer_released();
         }
@@ -162,13 +164,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
         if (!v->run_serve(pool, u, err)) {
-            std::string ple_e;
-            (void) v->ple_async_join(ple_e);
             release_from(v, one_card ? v->next_ : nullptr);
             return false;
         }
         if (v->next_ == nullptr && served) served();
-        if (v->next_ == nullptr && !v->commit_early(err)) return false;
+        if (v->next_ == nullptr && !v->commit_early(err)) {
+            std::string ple_e;
+            (void) v->ple_async_join(ple_e);
+            return false;
+        }
         if (!v->run_end(v->next_ == nullptr ? out : nullptr, err)) {
             release_from(v->next_, one_card ? v->next_ : nullptr);
             return false;
