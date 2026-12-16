@@ -740,6 +740,11 @@ private:
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
+    struct PleAsync;
+    PleAsync* ple_async_ = nullptr;
+    void ple_async_start(int T);
+    bool ple_async_join(std::string& err);
+    void ple_async_stop();
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)

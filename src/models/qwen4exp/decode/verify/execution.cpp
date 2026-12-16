@@ -23,13 +23,89 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
 using namespace verify_detail;
+
+struct Verifier::PleAsync {
+    std::mutex mu;
+    std::condition_variable cv_go;
+    std::condition_variable cv_done;
+    std::thread thr;
+    bool stop = false;
+    bool busy = false;
+    int T = 0;
+    bool ok = true;
+    std::string err;
+};
+
+void Verifier::ple_async_start(int T) {
+    if (ple_async_ == nullptr) {
+        ple_async_ = new PleAsync();
+        ple_async_->thr = std::thread([this]() {
+            PleAsync& p = *ple_async_;
+            std::unique_lock<std::mutex> lk(p.mu);
+            for (;;) {
+                p.cv_go.wait(lk, [&] { return p.busy || p.stop; });
+                if (p.stop) return;
+                const int n = p.T;
+                lk.unlock();
+                std::string e;
+                const bool ok = ss_->ple.table->gather_batch(fl_.ple_rows.data(), (size_t) n, h_ple_, e);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                basalt::platform::store_fence();
+                *(volatile uint32_t*) (h_flag_ + 8) = 1;
+                lk.lock();
+                p.ok = ok;
+                p.err = std::move(e);
+                p.busy = false;
+                p.cv_done.notify_one();
+            }
+        });
+    }
+    PleAsync& p = *ple_async_;
+    std::unique_lock<std::mutex> lk(p.mu);
+    p.cv_done.wait(lk, [&] { return !p.busy; });
+    p.T = T;
+    p.ok = true;
+    p.err.clear();
+    p.busy = true;
+    lk.unlock();
+    p.cv_go.notify_one();
+}
+
+bool Verifier::ple_async_join(std::string& err) {
+    if (ple_async_ == nullptr) return true;
+    PleAsync& p = *ple_async_;
+    std::unique_lock<std::mutex> lk(p.mu);
+    p.cv_done.wait(lk, [&] { return !p.busy; });
+    if (!p.ok) {
+        if (err.empty()) err = p.err;
+        p.ok = true;
+        p.err.clear();
+        return false;
+    }
+    return true;
+}
+
+void Verifier::ple_async_stop() {
+    if (ple_async_ == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lk(ple_async_->mu);
+        ple_async_->stop = true;
+    }
+    ple_async_->cv_go.notify_one();
+    if (ple_async_->thr.joinable()) ple_async_->thr.join();
+    delete ple_async_;
+    ple_async_ = nullptr;
+}
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace basalt::kernels;
@@ -86,6 +162,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
         if (!v->run_serve(pool, u, err)) {
+            std::string ple_e;
+            (void) v->ple_async_join(ple_e);
             release_from(v, one_card ? v->next_ : nullptr);
             return false;
         }
@@ -234,20 +312,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         }
         ar_handoff();
     } else {
-    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
+    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone;
+    // collect on a background I/O thread so layer 0's CPU experts run immediately without stalling behind NVMe PLE reads
     const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
-    if (ple_early) {
-        const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-            release_gpu_waits(5000);
-            (void) peer_released();
-            return false;
-        }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        basalt::platform::store_fence();
-        *(volatile uint32_t*) (h_flag_ + 8) = 1;
-        ms_host += ms_since(tp);
-    }
+    if (ple_early) ple_async_start(T);
     fl_.ple_early = ple_early;
     }
     return true;
@@ -414,7 +482,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
+    std::string ple_err;
+    const bool ple_ok = ple_async_join(ple_err);
     const bool dm_ok = dm_end(err);
+    if (!ple_ok) { err = ple_err; return false; }
     if (!window_intact(err) || !dm_ok) return false;
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
