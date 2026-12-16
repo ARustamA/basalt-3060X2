@@ -146,6 +146,9 @@ services:
             eng["drafter"] = drafter
         else:
             eng.pop("drafter", None)
+        if is_deepseek:
+            # DeepSeek-V4.1 reserves prefill chunk + margin internally (default 0); drop 700 MiB reserve
+            eng.pop("vram-reserve-mib", None)
         if is_deepseek and draft_experts != "":
             eng["draft-experts"] = int(draft_experts)
         else:

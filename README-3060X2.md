@@ -530,3 +530,28 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
    - 로드 시 40개 `ffn_gate_inp.weight` 행렬의 하위 16비트가 모두 0(원본 BF16)인지 전수 검사해 무손실인 경우 `Conv::Bf16High`로 BF16(`type 30`) 저장, 기존 `type 30` 라우터의 불필요한 F32 확장도 제거(**VRAM `150 MiB` 절약 = RTX 3060 카드당 `75 MiB` 확보**).
    - `session.cpp`/`prefill.cpp`에서 `router_bf16` / `bf16_rows_dot` 디스패치 (`ds41_router_parity` **bitwise identical** PASS):
      - `router T=1`: `28.87 → 18.77 us` (**1.54×**), `T=4`: `35.28 → 23.93 us` (**1.47×**), `T=6`: `40.92 → 30.71 us` (**1.33×**), 프리필 `T=1024`: `866.05 → 606.99 us` (**1.43×**).
+
+---
+
+## `DeepSeek-V4.1-Flash-1214-OpenUncensored-UD-IQ2_XXS` 구동 및 실측 (2026-12-16)
+
+- **모델**: `jamessmhong/DeepSeek-V4.1-Flash-1214-OpenUncensored-Basalt` (`288.86 GiB`, Unsloth `UD-IQ2_XXS` + `Q5_K` Engram + `Q8_0` DSpark + `BF16` Vision + `62`개 OpenUncensored `Q8_0` 잔차 프로젝션).
+- **엔진/컴포즈 개선**:
+  - 로드 시 **`routers: 40/40 stored as lossless BF16 (saved 150.0 MiB VRAM)`** 자동 적용.
+  - `docker-compose.yml`: DeepSeek-V4.1은 프리필 청크+마진을 내부 예약하므로 Qwen4용 `--vram-reserve-mib 700`을 제거(모델 기본값 `0 MiB`)해 12GB GPU 0의 탄력적 KV 풀 고갈을 방지하고 GPU 전문가 슬롯을 추가 확보 (`GPU 0: 18→22개`, `GPU 1: 29→32개`).
+- **실행 예시** (`2× RTX 3060 12GB split` + `182 GiB RAM`, 0% SSD 스필):
+  ```bash
+  cp .env-deepseek41-1214-iq2.example .env-deepseek41-1214-iq2
+  # .env-deepseek41-1214-iq2에 API_KEY 입력 후
+  docker compose --env-file .env-deepseek41-1214-iq2 up -d
+  ```
+
+### 실측 비교 (`1214-OpenUncensored-UD-IQ2_XXS` vs `1214-UD-IQ1_M`, `2× 3060 split`, `--kv fp8 --vision dynamic --draft-experts 32`, `temperature=0`)
+| 항목 | `1214-UD-IQ1_M` (`242.1 GiB`) | **`1214-OpenUncensored-UD-IQ2_XXS` (`288.9 GiB`)** | 비고 |
+| :--- | :---: | :---: | :--- |
+| **로드 크기 / 시간** | `131.9 GiB` (`52.7s`, RAM `123.1G`) | **`155.6 GiB` (`63.2s`, RAM `146.1G`)** | 둘 다 **0% SSD 스필**, BF16 라우터 `150 MiB` 절약 |
+| **영어 파이썬 LRU (`tg=256`)** | `25.4 t/s` (`dl=3.3`) | **`22.9 t/s`** (`dl=3.4`, `hit=57.4%`) | `typing` 포함 깔끔한 구현 |
+| **한국어 파이썬 LRU (`tg=256`)** | `24.0 t/s` (`dl=2.7`) | **`21.4 t/s`** (`dl=2.7`, `hit=62.6%`) | 한국어 주석·구조 정상 |
+| **한국어 일반 대화 (`tg=256`)** | `19.6 t/s` (`hit=80.7%`) | **`19.2 t/s`** (`hit=78.2%`) | 거의 동등 |
+| **장문 7.8K 니들 (`pp=7,808`)** | `pp=636 t/s`, `tg=22.7~24.0 t/s` | **`pp=605 t/s`**, **`tg=21.0 t/s`** (`dl=3.1`) | JSON 니들 100% 정확 추출 |
+| **비전 (`64×64` 빨간 PNG)** | `17.7 t/s` (`1.29s`) | **`20.6 t/s`** (`1.43s`, `#FF0000` 빨간색 인식) | `vision_mode=dynamic` 정상 |
