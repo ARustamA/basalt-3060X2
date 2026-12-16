@@ -493,3 +493,26 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
 | **`tg conv`** | `115 t/s` | **`116 ± 7 t/s`** (`acc 68.6%`, `dl 2.39`) | +0.9% |
 | **`tg struct`** | `234 t/s` | **`230 ± 2 t/s`** (`acc 94.5%`, `dl 6.85`) | 동등 |
 | **`tg prose`** | `94 t/s` | **`95 ± 2 t/s`** (`acc 60.8%`, `dl 1.69`) | +1.1% |
+
+---
+
+## `DeepSeek-V4.1-Flash` `sm_86` + `i9-10920X` 3단계 최적화 (2026-12-16)
+
+1. **CPU `IQ1_M` / i-quant 512-bit `AVX-512` 해제 (`src/kernels/cpu/iq_avx512.cpp`, `native_expert.cpp`, `expert_layout.cpp`, `CMakeLists.txt`)**:
+   - `iq_avx512.cpp` 내 유일한 VBMI 명령어(`scales4_u8`의 `_mm512_permutexvar_epi8`)를 AVX-512BW `_mm512_shuffle_epi8`로 교체(`objdump` 기준 VBMI 0개, ZMM 9,966개, `vpdpbusd`/`vpdpwssd` 1,245개).
+   - `iq_avx512_test`: 전수 비트 일치 PASS (`IQ1_M nt=6` **2.94×**, `Q8_K` 양자화 **5.86×**).
+2. **DSA 인덱서 `sm_86` FP16 Tensor Core 가속 (`src/models/deepseek41/kernels/attn_index.cu`)**:
+   - `CacheFormat::Fp8` 인덱서(`idx_score_tc_kernel`, `idx_score_l2_tc_kernel`)에 `PRMT` E2M1→FP16 + `mma.sync.aligned.m16n8k16.f32.f16` + UE8M0 FP32 스케일 결합 + `sm_86` 스필 방지 `__launch_bounds__`를 구현.
+   - `ds41_attn_index_parity` & `ds41_prefill_index_parity` 전수 PASS (`0 / 24,576` 불일치, `overlap 1.0000`).
+   - 98K 컨텍스트(`n=98304`, `T=6`) 기준: `Level2` **4.29×** (`880 → 205 us`), `Full` **2.64×** (`1,164 → 441 us`), `Level1` **2.47×** (`1,193 → 484 us`), `indexer_select_batch T=1024` `-1.39 ms/레이어`.
+3. **DSpark / Shared FFN `MXFP8` `gate+up` 페어 퓨전 + `DRAFT_EXPERTS` 실측 (`dspark.cpp`, `ops_kernels.cpp`)**:
+   - `dspark/gguf`의 `MXFP8`(`type 46`) `sh_gate`/`sh_up`을 `native_mxfp8_mmvq_pair` 단일 커널로 통합 (`ds41_dspark_parity` PASSED).
+   - `DRAFT_EXPERTS=64`는 12GB GPU 0의 탄력적 KV 풀 공간을 소진(`0 MiB free`)하므로 **`DRAFT_EXPERTS=32`**가 최적임을 실측 확정.
+
+### 종합 실측 비교 (`DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `2× RTX 3060 split`, `DRAFT_EXPERTS=32`, `temperature=0`)
+| 워크로드 | 최적화 전 | **1~3단계 적용 후** | 변화 |
+| :--- | :---: | :---: | :---: |
+| **영어 파이썬 LRU (`tg=256`)** | `22.5 t/s` (`14.33s`) | **`25.4 t/s`** (`13.04s`, `dl=3.3`) | **+12.9%** |
+| **한국어 파이썬 LRU (`tg=256`)** | `18.7 t/s` (`16.03s`) | **`24.0 t/s`** (`12.95s`, `dl=2.7`) | **+28.3%** |
+| **한국어 일반 대화 (`tg=256`)** | `19.1 t/s` (`15.57s`) | **`19.6 t/s`** (`15.15s`, `hit=80.7%`) | **+2.6%** |
+| **장문 7.8K 니들 (`tg=108`)** | `22.2 t/s` (`pp=637 t/s`) | **`22.7~24.0 t/s`** (`pp=636 t/s`, JSON 100%) | **+2.3~8.1%** (98K DSA 2.5~4.3×↑) |

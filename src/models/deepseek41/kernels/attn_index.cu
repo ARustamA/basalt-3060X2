@@ -473,11 +473,35 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+// Decode 8 packed E2M1 nibbles -> 4 unscaled FP16x2 registers via PRMT register LUT (exact in FP16, zero scales).
+__device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&d)[4]) {
+    constexpr uint32_t kLutLo = 0x3e3c3800u;   // FP16 high bytes for mags 0..3: 0x00, 0x38, 0x3c, 0x3e
+    constexpr uint32_t kLutHi = 0x46444240u;   // FP16 high bytes for mags 4..7: 0x40, 0x42, 0x44, 0x46
+    const uint32_t wh = w >> 16;
+    const uint32_t m_lo = __byte_perm(kLutLo, kLutHi, w & 0x7777u);
+    const uint32_t m_hi = __byte_perm(kLutLo, kLutHi, wh & 0x7777u);
+    d[0] = __byte_perm(0u, m_lo, 0x5040u) | ((w & 0x0008u) << 12) | ((w & 0x0080u) << 24);
+    d[1] = __byte_perm(0u, m_lo, 0x7060u) | ((w & 0x0800u) << 4)  | ((w & 0x8000u) << 16);
+    d[2] = __byte_perm(0u, m_hi, 0x5040u) | ((wh & 0x0008u) << 12) | ((wh & 0x0080u) << 24);
+    d[3] = __byte_perm(0u, m_hi, 0x7060u) | ((wh & 0x0800u) << 4)  | ((wh & 0x8000u) << 16);
+}
+
+__device__ __forceinline__ void mma16816_f16_f32(float c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) c; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -485,8 +509,70 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+}
+#endif
+
+// Score N tiles of 8 keys across all 128 dims (four K=32 UE8M0 groups). On sm_100+ calls native mma16864_mxfp4;
+// on sm_80..sm_99 hoists A's E2M1->FP16 PRMT decode and UE8M0 shuffles outside the N loop and runs exact
+// unscaled FP16 m16n8k16 MMAs followed by FP32 power-of-two scale folding (zero FP16 overflow/underflow).
+template <int N>
+__device__ __forceinline__ void score_mxfp4_tiles(float (&acc)[N][4], const uint32_t a0[4], const uint32_t a1[4],
+                                                  uint32_t sfa0, uint32_t sfa1, const uint32_t* Bcur, int n_base,
+                                                  int group, int tig) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
+        const uint32_t sfb = br[16];
+        const uint32_t b0 = br[tig];
+        const uint32_t b1 = br[4 + tig];
+        mma16864_mxfp4(acc[n], a0, b0, b1, sfa0, sfb & 0xffffu);
+        const uint32_t b2 = br[8 + tig];
+        const uint32_t b3 = br[12 + tig];
+        mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t sfa0_r0 = __shfl_sync(0xffffffffu, sfa0, (group << 2) | 0);
+    const uint32_t sfa0_r1 = __shfl_sync(0xffffffffu, sfa0, (group << 2) | 1);
+    const uint32_t sfa1_r0 = __shfl_sync(0xffffffffu, sfa1, (group << 2) | 0);
+    const uint32_t sfa1_r1 = __shfl_sync(0xffffffffu, sfa1, (group << 2) | 1);
+    const uint32_t a_lo[4] = {a0[0], a0[2], a1[0], a1[2]};
+    const uint32_t a_hi[4] = {a0[1], a0[3], a1[1], a1[3]};
+    const float sa0_arr[4] = {rows::ue8m0_value(sfa0_r0 & 0xffu), rows::ue8m0_value((sfa0_r0 >> 8) & 0xffu),
+                              rows::ue8m0_value(sfa1_r0 & 0xffu), rows::ue8m0_value((sfa1_r0 >> 8) & 0xffu)};
+    const float sa1_arr[4] = {rows::ue8m0_value(sfa0_r1 & 0xffu), rows::ue8m0_value((sfa0_r1 >> 8) & 0xffu),
+                              rows::ue8m0_value(sfa1_r1 & 0xffu), rows::ue8m0_value((sfa1_r1 >> 8) & 0xffu)};
+    uint32_t sfb0[N], sfb1[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        const uint32_t sfb = Bcur[(n_base + n * 8 + group) * kIdxRowWords + 16];
+        sfb0[n] = __shfl_sync(0xffffffffu, sfb, tig * 8);
+        sfb1[n] = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        uint32_t ad0[4], ad1[4];
+        e2m1x8_to_f16x2(a_lo[s], ad0);
+        e2m1x8_to_f16x2(a_hi[s], ad1);
+        const float sa0 = sa0_arr[s];
+        const float sa1 = sa1_arr[s];
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            uint32_t bd[4];
+            e2m1x8_to_f16x2(Bcur[(n_base + n * 8 + group) * kIdxRowWords + s * 4 + tig], bd);
+            const float sb0 = rows::ue8m0_value((sfb0[n] >> (s * 8)) & 0xffu);
+            const float sb1 = rows::ue8m0_value((sfb1[n] >> (s * 8)) & 0xffu);
+            float p[4] = {0.f, 0.f, 0.f, 0.f};
+            mma16816_f16_f32(p, ad0[0], ad1[0], ad0[1], ad1[1], bd[0], bd[1]);
+            mma16816_f16_f32(p, ad0[2], ad1[2], ad0[3], ad1[3], bd[2], bd[3]);
+            acc[n][0] = fmaf(p[0], sa0 * sb0, acc[n][0]);
+            acc[n][1] = fmaf(p[1], sa0 * sb1, acc[n][1]);
+            acc[n][2] = fmaf(p[2], sa1 * sb0, acc[n][2]);
+            acc[n][3] = fmaf(p[3], sa1 * sb1, acc[n][3]);
+        }
+    }
 #else
-    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb;
+    (void) acc; (void) a0; (void) a1; (void) sfa0; (void) sfa1; (void) Bcur; (void) n_base; (void) group; (void) tig;
 #endif
 }
 
@@ -507,8 +593,14 @@ __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_
           "f"(f1.x * inv_s), "f"(f1.y * inv_s), "f"(f1.z * inv_s), "f"(f1.w * inv_s));
     return out;
 #else
-    (void) f0; (void) f1; (void) inv_s;
-    return 0u;
+    return rows::e2m1_code(f0.x * inv_s)
+         | (rows::e2m1_code(f0.y * inv_s) << 4)
+         | (rows::e2m1_code(f0.z * inv_s) << 8)
+         | (rows::e2m1_code(f0.w * inv_s) << 12)
+         | (rows::e2m1_code(f1.x * inv_s) << 16)
+         | (rows::e2m1_code(f1.y * inv_s) << 20)
+         | (rows::e2m1_code(f1.z * inv_s) << 24)
+         | (rows::e2m1_code(f1.w * inv_s) << 28);
 #endif
 }
 
@@ -559,7 +651,7 @@ __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int h
 }
 
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
+__global__ void __launch_bounds__(kTok * 64, BASALT_CUDA_CC >= 100 ? (kTok == 2 ? 6 : kTok == 4 ? 4 : 2) : (kTok == 2 ? 4 : kTok == 4 ? 2 : 1))
 idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
                     const uint8_t* __restrict__ ik, int n_comp, int ratio,
@@ -627,17 +719,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
             for (int n = 0; n < 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
 
             const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
-#pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const uint32_t* br = Bcur + (n * 8 + group) * kIdxRowWords;
-                const uint32_t sfb = br[16];
-                const uint32_t b0 = br[tig];
-                const uint32_t b1 = br[4 + tig];
-                mma16864_mxfp4(acc[n], a0, b0, b1, sfa0, sfb & 0xffffu);
-                const uint32_t b2 = br[8 + tig];
-                const uint32_t b3 = br[12 + tig];
-                mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
-            }
+            score_mxfp4_tiles<8>(acc, a0, a1, sfa0, sfa1, Bcur, 0, group, tig);
 
             // In-register ReLU * w_scaled reduction across the 16 heads owned by this warp.
 #pragma unroll
@@ -757,17 +839,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
 
         const int n_base = n_half * 32;
         const uint32_t* Bcur = Bs + cur * (kTcRows * kIdxRowWords);
-#pragma unroll
-        for (int n = 0; n < 4; ++n) {
-            const uint32_t* br = Bcur + (n_base + n * 8 + group) * kIdxRowWords;
-            const uint32_t sfb = br[16];
-            const uint32_t b0 = br[tig];
-            const uint32_t b1 = br[4 + tig];
-            mma16864_mxfp4(acc[n], a0, b0, b1, sfa0, sfb & 0xffffu);
-            const uint32_t b2 = br[8 + tig];
-            const uint32_t b3 = br[12 + tig];
-            mma16864_mxfp4(acc[n], a1, b2, b3, sfa1, sfb >> 16);
-        }
+        score_mxfp4_tiles<4>(acc, a0, a1, sfa0, sfa1, Bcur, n_base, group, tig);
 
         float s_even[4], s_odd[4];
 #pragma unroll
@@ -1925,7 +1997,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 100);
+    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 80);
     if (kHasMxFp4Tc && a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
@@ -2052,7 +2124,7 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 100);
+    constexpr bool kHasMxFp4Tc = (BASALT_CUDA_CC >= 80);
     if (kHasMxFp4Tc && a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;

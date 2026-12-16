@@ -62,7 +62,7 @@ bool cpu_avx512_vnni_ok() {
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
         // F (16), DQ (17), BW (30), VL (31), VNNI (ecx 11) — no VBMI required (Cascade Lake+)
-        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u);
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ebx >> 8) & 1u);
     }();
     return ok;
 }
