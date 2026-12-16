@@ -301,9 +301,10 @@ constexpr int kInkWidth = 2304, kInkFf = 1152;
 // The tile shapes by the call's pairs: the fewest take shallow 8-entry tiles, a few more deeper pipelines (NVFP4 gate/up) or
 // wider items (MXFP8), more 16-entry tiles, a wide batch 32-entry tiles. Every shape gives an entry the same bits.
 constexpr int kLNarrow = 24, kLSmall = 128, kLWide = 1024;
-template<int TY, int K> using LNarrow = xt::Cfg<TY, K, 8, 64, 3>;
-template<int TY, int K> using LSmall = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, 3>;
-template<int TY, int K> using LSmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
+template<int TY, int K> constexpr int kTileChunk = (TY == xt::kNvfp4 && (K % 256) == 0) ? 256 : xt::kChunk;
+template<int TY, int K> using LNarrow = xt::Cfg<TY, K, 8, 64, kTileChunk<TY, K> == 256 ? 2 : 3, kTileChunk<TY, K>>;
+template<int TY, int K> using LSmall = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, kTileChunk<TY, K> == 256 ? 2 : 3, kTileChunk<TY, K>>;
+template<int TY, int K> using LSmallGu = xt::Cfg<TY, K, 8, 128, 2, kTileChunk<TY, K>>;
 template<int TY, int K> using LMid = xt::Cfg<TY, K, 16, 128, 2>;
 template<int TY, int K> using LWide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 : 64, 2>;
 

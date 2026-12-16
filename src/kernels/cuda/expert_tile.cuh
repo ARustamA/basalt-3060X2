@@ -40,18 +40,24 @@ constexpr int kTicketCh = 64;        ///< channels one finish ticket counts
 constexpr int kMaxGroups = 256;      ///< groups (experts) a call has at most
 
 /// The tile shape of a call: work items of ROWS weight rows x TT entries, NS stages.
-template<int TY, int K, int TT_, int ROWS_, int NS_>
+template<int TY, int K, int TT_, int ROWS_, int NS_, int CHUNK_ = kChunk>
 struct Cfg {
-    static constexpr int TT = TT_, ROWS = ROWS_, NS = NS_, NT = 2 * ROWS_;
+    static constexpr int TT = TT_, ROWS = ROWS_, NS = NS_, NT = 2 * ROWS_, CHUNK = CHUNK_;
+    static constexpr int NH = CHUNK / 64;
     static constexpr int ROWB = TY == kNvfp4 ? K / 64 * 36 : K / 128 * 132;   ///< bytes of a weight row
-    static constexpr int CB = TY == kNvfp4 ? 72 : 132;                         ///< bytes of a row's chunk
-    static constexpr int WSZ = TY == kNvfp4 ? 72 : 136;  ///< bytes staged a row a chunk: 8-byte pieces from the 8-aligned byte at or before it
-    static constexpr int WP = WSZ / 8;
-    static constexpr int KC = K / kChunk;
-    static constexpr int AST = 2 * kChunk + 16;          ///< a staged activation chunk's stride (16 more: no bank conflicts)
+    static constexpr int CB = TY == kNvfp4 ? NH * 36 : 132;                   ///< bytes of a row's chunk
+    static constexpr int WSZ = TY == kNvfp4 ? CB : 136;  ///< bytes staged a row a chunk: WCOPY-byte pieces
+    static constexpr int WCOPY = (TY == kNvfp4 && (CB % 16) == 0 && (ROWB % 16) == 0) ? 16 : 8;
+    static constexpr int WP = WSZ / WCOPY;
+    static constexpr int KC = K / CHUNK;
+    static constexpr int AP = CHUNK / 8;
+    static constexpr int AP_SHIFT = CHUNK == 256 ? 5 : 4;
+    static constexpr int AST = 2 * CHUNK + 16;          ///< a staged activation chunk's stride (16 more: no bank conflicts)
     static constexpr int W_SLOT = ROWS * WSZ, A_SLOT = TT * AST, SLOT = W_SLOT + A_SLOT;
     static constexpr int SMEM = NS * SLOT;
-    static_assert(K % kChunk == 0 && ROWS % 16 == 0 && TT % 8 == 0 && W_SLOT % 16 == 0, "tile shape");
+    static_assert(K % CHUNK == 0 && (CHUNK == 128 || (CHUNK == 256 && TY == kNvfp4)) && ROWS % 16 == 0 && TT % 8 == 0 &&
+                      W_SLOT % 16 == 0,
+                  "tile shape");
     static_assert(SMEM <= 100 * 1024, "stages fit an SM's shared memory");
 };
 
@@ -230,29 +236,33 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
     const int ra = GU ? 8 * w + g : 16 * w + 2 * g;
     const int rb = GU ? C::ROWS / 2 + 8 * w + g : 16 * w + 2 * g + 1;
     // a thread's copies of every chunk, worked out once: weight piece id = tid + NT k (row id / WP, piece id % WP) at its
-    // row's offset from the first row's 8-aligned start, activation piece id = tid + NT k (entry id / 16, piece id % 16)
-    constexpr int WS = (C::ROWS * C::WP + C::NT - 1) / C::NT, AS = (C::TT * 16 + C::NT - 1) / C::NT;
+    // row's offset from the first row's WCOPY-aligned start, activation piece id = tid + NT k (entry id / AP, piece id % AP)
+    constexpr int WS = (C::ROWS * C::WP + C::NT - 1) / C::NT, AS = (C::TT * C::AP + C::NT - 1) / C::NT;
     const uint8_t* const wbase =
-        reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(rowp[0]) & ~(uintptr_t) 7);
+        reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(rowp[0]) & ~(uintptr_t) (C::WCOPY - 1));
     uint32_t woff[WS], wdst[WS];
 #pragma unroll
     for (int k = 0; k < WS; ++k) {
         const int id = tid + C::NT * k, r = id / C::WP, p = id - r * C::WP;
         woff[k] = id < C::ROWS * C::WP ? (uint32_t) (rowp[r] - wbase) : 0u;
-        wdst[k] = (uint32_t) (r * C::WSZ + 8 * p) | (uint32_t) (8 * p) << 16;
+        wdst[k] = (uint32_t) (r * C::WSZ + C::WCOPY * p) | (uint32_t) (C::WCOPY * p) << 16;
     }
     uint32_t aoff[AS];
 #pragma unroll
     for (int k = 0; k < AS; ++k) {
-        const int id = tid + C::NT * k, t = id >> 4, p = id & 15;
-        aoff[k] = id < C::TT * 16 && t < n ? (uint32_t) (s_arow[t] * K + 8 * p) : ~0u;
+        const int id = tid + C::NT * k, t = id >> C::AP_SHIFT, p = id & (C::AP - 1);
+        aoff[k] = id < C::TT * C::AP && t < n ? (uint32_t) (s_arow[t] * K + 8 * p) : ~0u;
     }
     const auto load_w = [&](int q, int s) {
         uint8_t* ws = smem + s * C::SLOT;
 #pragma unroll
         for (int k = 0; k < WS; ++k) {
-            if (C::ROWS * C::WP % C::NT == 0 || tid + C::NT * k < C::ROWS * C::WP)
-                cp_async8(ws + (wdst[k] & 0xffffu), wbase + ((woff[k] + (uint32_t) (q * C::CB)) & ~7u) + (wdst[k] >> 16), pol);
+            if (C::ROWS * C::WP % C::NT == 0 || tid + C::NT * k < C::ROWS * C::WP) {
+                if constexpr (C::WCOPY == 16)
+                    cp_async16(ws + (wdst[k] & 0xffffu), wbase + woff[k] + (uint32_t) (q * C::CB) + (wdst[k] >> 16));
+                else
+                    cp_async8(ws + (wdst[k] & 0xffffu), wbase + ((woff[k] + (uint32_t) (q * C::CB)) & ~7u) + (wdst[k] >> 16), pol);
+            }
         }
     };
     const auto load_a = [&](int q, int s) {
@@ -260,7 +270,7 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
 #pragma unroll
         for (int k = 0; k < AS; ++k) {
             const int id = tid + C::NT * k;
-            if (aoff[k] != ~0u) cp_async16(as + (id >> 4) * C::AST + 16 * (id & 15), X + aoff[k] + q * kChunk);
+            if (aoff[k] != ~0u) cp_async16(as + (id >> C::AP_SHIFT) * C::AST + 16 * (id & (C::AP - 1)), X + aoff[k] + q * C::CHUNK);
         }
     };
     // the first NS - 1 chunks: the weights may have been issued before the caller's wait (one commit group with chunk 0's
@@ -291,7 +301,7 @@ __device__ __forceinline__ void item_loop(uint8_t* smem, const uint8_t* const* r
         // MXFP8: the chunk's offset in a staged row (the row's start plus q blocks of 132 bytes, mod 8)
         const int qa = TY == kMxfp8 ? ((oa + 4 * q) & 7) : 0, qb = TY == kMxfp8 ? ((ob + 4 * q) & 7) : 0;
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
+        for (int h = 0; h < C::NH; ++h) {
             uint32_t pa[8], pb[8];
             decode_row<TY>(W + ra * C::WSZ, qa, h, c, pa);
             decode_row<TY>(W + rb * C::WSZ, qb, h, c, pb);
@@ -438,8 +448,12 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
         for (int id = tid; id < C::ROWS * C::WP; id += C::NT) {
             const int r = id / C::WP, p = id - r * C::WP;
             const uint8_t* a = s_rowp[r] + q * C::CB;
-            const uint8_t* a8 = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a) & ~(uintptr_t) 7);
-            cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
+            if constexpr (C::WCOPY == 16) {
+                cp_async16(ws + r * C::WSZ + 16 * p, a + 16 * p);
+            } else {
+                const uint8_t* a8 = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(a) & ~(uintptr_t) 7);
+                cp_async8(ws + r * C::WSZ + 8 * p, a8 + 8 * p, pol);
+            }
         }
     }
     if constexpr (PDL) {
