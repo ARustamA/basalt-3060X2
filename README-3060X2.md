@@ -587,3 +587,20 @@ git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >
   - `tg struct` (7,230 tok): `218.6 → 225.7 t/s` (**+3.2%**)
   - `tg prose` (1,200 tok): `91.4 → 92.8 t/s` (**+1.5%**)
   - `pp4096`: `3,264 → 3,269 t/s`
+
+### DeepSeek-V4.1 CPU AVX-512 (`vpgatherdq` + 멀티행 `NT=1`) 무손실 가속 (2026-12-17)
+- **배경 (`perf` 실측)**: 2× RTX 3060 `split` + i9-10920X 환경에서 `expert_tier_lookup`이 공유 토큰 수(`nt >= 2`)가 많은 미스를 PCIe로 우선 전송하면서, CPU 오프로드 활성 연산의 **98% 이상이 단일 토큰(`NT == 1`)**으로 집중됨. 기존 `iq_avx512.cpp`의 8회 스칼라 테이블 로드(GPR 스필·Port-5 셔플 병목)와 `down_proj` `nt == 1`의 `ggml` AVX2 폴백(`16.3%`) 때문에 67.3 GB/s DDR4 환경에서 실효 `12~24 GB/s`에 머무르던 문제를 해소.
+- **변경 파일**:
+  1. `src/kernels/cpu/iq_avx512.cpp`:
+     - `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S` 그리드 조회를 스칼라 `_mm512_set_epi64` → **하드웨어 `_mm512_i32gather_epi64`(`vpgatherdq`)**로 전환(비-VBMI 순수 AVX-512BW + VNNI).
+     - `vpshufb` 1-명령 스케일 브로드캐스트, `IQ2_XS` 무-`pext`/`pdep` 부호 추출, `IQ1_S` 전 토큰 `vpdpbusd` 통합.
+     - **`NT == 1` 전용 멀티행(`R=2`/`R=4`) 커널(`iq1s_nt1_multi`, `iq2_nt1_multi`)** 추가: 활성화 블록(`qs`, `bsums`, `d`)을 2~4개 출력 행이 공유.
+  2. `src/kernels/cpu/native_expert.cpp`:
+     - `down_proj` 및 `gu_proj`의 `nt == 1` 경로에서 `IQ2_XXS`, `IQ2_XS`, `IQ2_S`가 `ggml` AVX2 폴백 대신 새 AVX-512 멀티행 커널을 타도록 활성화.
+- **패리티 및 마이크로벤치마크 (`i9-10920X`, 11스레드, 100% 비트 일치)**:
+  - `./build/iq_avx512_test`: **PASS** (고정 해시 5종 동일, `exact AVX-512 IQ gu/down rows & Q8_K quant_h: bit-exact ok`).
+  - 커널별 중앙값 가속(`bit_diff=0/256`): `IQ1_S` **1.62~1.66×**, `IQ2_XXS` **1.25~1.31×**, `IQ2_XS` **1.42~2.07×**, `IQ2_S` **1.67~1.70×**.
+- **실기 A/B 비교 (`DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `2× RTX 3060 split`, `--kv fp8 --max-context 262144 --draft-experts 32 --ple-io direct`, `512 tok`)**:
+  - **Greedy (`temperature=0`)**: Verify **`168.52 → 137.79 ms/window` (-18.2%, 1.22×)**, 전체 **`21.70 → 29.52 t/s` (+36.0%)**, VRAM 적중률 `55.4/45.1% → 60.1/48.6%`, PCIe 버스 복사 `14.0/20.9% → 10.0/15.1%`.
+  - **Sampled (`seed=42`, `temp=1.0`)**: Verify **`168.16 → 147.27 ms/window` (-12.4%, 1.14×)**, 전체 **`26.22 → 28.28 t/s`** (동일 수락률 기준 ~29.7 t/s).
+  - **런타임 설정 검증**: `--draft-experts 32` + GPU 0 기본 배치 + `kAdmitMargin=2`가 `--draft-experts 64`(`157~160 ms`), `--diag-drafter-gpu 1`(`145.7 ms`), `kAdmitMargin=4`(`144.1 ms`) 대비 가장 낮은 verify 지연과 최고 VRAM 적중률을 기록해 기본값 유지 확정.
