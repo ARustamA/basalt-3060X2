@@ -8,7 +8,7 @@ services:
         CUDA_ARCH: "86"
         BASALT_MODELS: "all"
     image: basalt:sm86
-    container_name: basalt
+    container_name: ${CONTAINER_NAME:-basalt}
     restart: unless-stopped
     ipc: host
     ulimits:
@@ -20,7 +20,7 @@ services:
       - ${MODELS_DIR:-/mnt2/basalt/models}:/models:ro
       - ./basalt_config.json:/data/basalt_config.json:ro
       - ./data/control-vectors:/data/control-vectors:ro
-      - ./cache:/data/.cache/basalt
+      - ${CACHE_DIR:-./cache}:/data/.cache/basalt
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -32,6 +32,7 @@ services:
       - GPU_SHARE=${GPU_SHARE:-}
       - MAX_LEN=${MAX_LEN:-262144}
       - PARALLEL=${PARALLEL:-2}
+      - POOL_WORKERS=${POOL_WORKERS:-}
       - KV_RESIDENT=${KV_RESIDENT:-32768}
       - KV_CACHE=${KV_CACHE:-int8}
       - SPEC=${SPEC:-MTP}
@@ -70,6 +71,7 @@ services:
         gpu_mode = env_clean("GPU_MODE", "peer").lower()
         gpu_share = env_clean("GPU_SHARE", "")
         par = int(env_clean("PARALLEL", "2") or "2")
+        pool_workers = env_clean("POOL_WORKERS", "")
         max_len = int(env_clean("MAX_LEN", "262144") or "262144")
         kv_res = int(env_clean("KV_RESIDENT", "0") or "0")
         kv_cache = env_clean("KV_CACHE", "int8").lower()
@@ -117,6 +119,7 @@ services:
         is_qwen4 = "qwen4" in m.lower()
         is_deepseek = "deepseek" in m.lower()
         is_glm = "glm" in m.lower()
+        is_mistral5 = "mistral5" in m.lower() or "nemochonk" in m.lower()
 
         if kv_cache and kv_cache not in ("auto", "default") and not is_glm:
             mdl["kv"] = kv_cache
@@ -128,11 +131,18 @@ services:
             mdl.pop("max-running", None)
         else:
             mdl["max-running"] = par
+        if pool_workers != "":
+            eng["pool-workers"] = int(pool_workers)
+        else:
+            eng.pop("pool-workers", None)
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
         if not (is_qwen_fn or is_qwen4):
             # Drop qwen4exp-specific engine flags for other architectures
-            for k in ("resident-experts", "expert-profile-save", "prefill", "peer-reserve-mib", "expert-cache"):
+            drop_keys = ("resident-experts", "expert-profile-save", "prefill", "expert-cache") if is_mistral5 else ("resident-experts", "expert-profile-save", "prefill", "peer-reserve-mib", "expert-cache")
+            for k in drop_keys:
                 eng.pop(k, None)
+            if is_mistral5:
+                eng["vram-reserve-mib"] = 600
         elif is_qwen4:
             eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
         if (is_qwen_fn or is_qwen4 or is_deepseek) and ple_io in ("ram", "direct"):
@@ -200,7 +210,7 @@ services:
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
         refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         print(
-            f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} "
+            f"[entrypoint] model=/models/{m} alias={alias_str} gpu={gpus} gpu-mode={gpu_mode_str} parallel={par} pool={eng.get("pool-workers", "auto")} "
             f"max-context={max_len} kv={mdl.get("kv", "default")} spec={spec_mode}(win={eng.get("spec", "default")}) "
             f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
             f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",

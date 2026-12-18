@@ -322,6 +322,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     return true;
 }
 
+void native_fmt_gateless(NativeFmt& f, float cap) {
+    f.relu2_cap = cap;
+    f.up_off = 0;
+    f.down_off = f.up_row * (size_t) f.n_ff;
+    f.bytes = f.down_off + f.d_row * (size_t) f.n_embd + f.tail;
+}
+
 size_t native_act_stride() {
     size_t n = kNativeActBytes;
     for (const NativeFmt& f : expert_layout().fmt) n = std::max(n, f.act_bytes);
@@ -374,6 +381,25 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
+        NativeFmt u = f;
+        u.relu2_cap = 0.f;
+        u.d_type = f.up_type;
+        u.d_act = f.gu_act;
+        u.d_row = f.up_row;
+        u.down_off = f.up_off;
+        u.n_ff = u.n_ffk = f.n_embd;
+        u.n_embd = f.n_ff;
+        u.tail = 0;
+        native_down_rows(u, blob, act, nt, ff, r0, r1);
+        const float c = f.relu2_cap;
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) {
+                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
+                ff[t][r] = v * v;
+            }
+        return;
+    }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {
         if (stq_pair_supported(f.gu_type)) stq_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
         else exl3_gu_rows(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
@@ -383,7 +409,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
     // only: an AVX-512 CPU keeps the ggml dot for it.
-    static const bool avx512_vbmi = cpu_avx512_ok();
     static const bool avx512 = cpu_avx512_vnni_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
@@ -471,7 +496,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI / NEON kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
-    if (avx512_vbmi && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
@@ -496,7 +521,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
-    static const bool avx512_vbmi = cpu_avx512_ok();
     static const bool avx512 = cpu_avx512_vnni_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
@@ -531,7 +555,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512_vbmi && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

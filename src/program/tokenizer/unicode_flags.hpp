@@ -97,4 +97,8 @@ const uint16_t* cpt_flag_table();
 /// The end of the third regex's match at `p` in [p, end); `p` when it does not match there.
 size_t match_words(const std::vector<uint32_t>& cps, const std::vector<uint16_t>& fl, size_t p, size_t end);
 
+
+inline constexpr bool is_ascii_letter(uint32_t c) { return ((c | 0x20u) - 'a') <= 25u; }
+inline constexpr bool is_ascii_digit(uint32_t c) { return (c - '0') <= 9u; }
+
 }  // namespace basalt::program::tokenizer
