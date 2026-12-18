@@ -94,6 +94,7 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    int stage_bufs_ = 2;
     struct Staged {
         int k;
         const uint8_t* host;

@@ -151,23 +151,65 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         }
         return most;
     };
-    // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
+    // the room: the buffers, and stage_bufs_ layers' staging of the experts off the card, which grows as the tier lends
+    stage_bufs_ = 2;
     int most = most_off();
+    // On tight VRAM cards (e.g. 12 GB), double-buffered staging (~3.3 GiB) forces tiny chunks (512 rows) so every
+    // 512 rows re-streams all 46 GiB of experts over PCIe. If single-buffer staging (~1.67 GiB) fits >= 2x wider chunks
+    // (e.g. 2048 rows), halving the PCIe copy count is ~2.5-3x faster than hiding compute behind double buffering.
+    if (most > 0 && rows_ > kMinChunk) {
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        const uint64_t tier_b = (uint64_t) std::max<int64_t>(0, tier->slots()) * slot;
+        const uint64_t max_avail = fb + tier_b > tier->free_floor() ? (fb + tier_b) - tier->free_floor() : 0;
+        const uint64_t full_off = (uint64_t) NE;   // worst-case after full tier lend
+        auto widest_for = [&](int bufs) -> int {
+            const uint64_t stg = (uint64_t) bufs * full_off * slot;
+            for (int r = rows_; r >= kMinChunk; r = (r == kMinChunk ? 0 : std::max(kMinChunk, r / 2))) {
+                if (work_bytes(r) + kMargin + stg <= max_avail) return r;
+                if (r == kMinChunk) break;
+            }
+            return 0;
+        };
+        const int r2 = widest_for(2), r1 = widest_for(1);
+        if (r1 >= 2 * std::max(r2, kMinChunk) || (r2 == 0 && r1 > 0)) {
+            stage_bufs_ = 1;
+            rows_ = fit_ = r1;
+            basalt::log::info("basalt mistral5", "prompt path: single-buffer staging with %d-row chunks (double-buffered max %d rows)",
+                              r1, r2);
+        }
+    }
+    uint64_t own = work_bytes(rows_) + kMargin;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
+        const uint64_t need = own + (uint64_t) stage_bufs_ * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         if (avail >= need) break;
-        // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
-        const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
+        // lending takes slots from every layer, so the staging grows by stage_bufs_ slots for each one a layer gives up
+        const uint64_t short_b = need - avail, ask = need + short_b / 4 + (uint64_t) stage_bufs_ * short_b / (uint64_t) NL;
+        bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
+            round = -1;
+            continue;
+        }
+        if (!lent && tier->slots() > 0) {   // partial lend overshot the tier's size: give up the full tier for prefill
+            const int64_t had = tier->slots();
+            tier->lend_all();
+            if (tier->slots() < had) {
+                basalt::log::info("basalt mistral5", "prompt path: lent full VRAM expert tier (%lld slots) for %d-row chunks",
+                                  (long long) had, rows_);
+                lent = true;
+            }
+        }
+        if (!lent && stage_bufs_ > 1) {     // tight 12 GB cards: single-buffer staging halves staging VRAM (~1.7 GiB saved)
+            stage_bufs_ = 1;
+            basalt::log::info("basalt mistral5", "prompt path: single-buffer expert staging (%llu MiB short for double-buffered)",
+                              (unsigned long long) (short_b >> 20));
             round = -1;
             continue;
         }
@@ -187,7 +229,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     if (!alloc_all(err)) return false;
     stage_n_ = most;
     if (most > 0) {
-        const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
+        const size_t bytes = (size_t) stage_bufs_ * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
         if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
             cudaGetLastError();
             staging_ = nullptr;
@@ -206,7 +248,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
             if (!dev) {
-                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
+                const int sb = stage_bufs_ == 1 ? 0 : (l & 1);
+                dev = staging_ + ((size_t) sb * stage_n_ + k) * slot;
                 const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
                 ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
             }
@@ -250,7 +293,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 }
 
 void PromptPath::issue(int l) {
-    const int b = l & 1;
+    const int b = stage_bufs_ == 1 ? 0 : (l & 1);
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
     for (const Staged& x : ram_[(size_t) l])
@@ -260,9 +303,8 @@ void PromptPath::issue(int l) {
 
 void PromptPath::start(cudaStream_t st) {
     if (!staging_) return;
-    cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
-    cudaEventRecord(done_[1], st);
-    for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
+    for (int b = 0; b < stage_bufs_; ++b) cudaEventRecord(done_[b], st);
+    for (int l = 0; l < std::min(stage_bufs_, m_.geo().n_moe); ++l) issue(l);
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
@@ -307,7 +349,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
     prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
     prefill::mxfp8::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
-    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    const int sb = stage_bufs_ == 1 ? 0 : (l & 1);
+    if (staging_) cudaStreamWaitEvent(st, copied_[sb], 0);
     prefill::mxfp8::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
     up.w_rows = F;
@@ -336,9 +379,9 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     dn.dst = out;
     dn.ld_dst = LT;
     prefill::mxfp8::run(dn, st);
-    if (staging_) {   // the buffer is free for the layer after the next
-        cudaEventRecord(done_[l & 1], st);
-        if (l + 2 < g.n_moe) issue(l + 2);
+    if (staging_) {   // the buffer is free for the next layer that maps to it
+        cudaEventRecord(done_[sb], st);
+        if (l + stage_bufs_ < g.n_moe) issue(l + stage_bufs_);
     }
 }
 
