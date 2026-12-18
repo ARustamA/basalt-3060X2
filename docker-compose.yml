@@ -127,7 +127,7 @@ services:
             mdl.pop("kv", None)
 
         mdl.pop("parallel", None)
-        if is_glm:
+        if is_glm or is_mistral5:
             mdl.pop("max-running", None)
         else:
             mdl["max-running"] = par
