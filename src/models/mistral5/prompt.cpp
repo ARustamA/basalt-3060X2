@@ -28,7 +28,8 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 constexpr uint64_t kMiB = 1ull << 20;
-constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
+constexpr uint64_t kMargin = 256 * kMiB;
+constexpr int64_t kMx8Bf16Elems = 12288LL * 3072LL;   // 72 MiB BF16 scratch for sm_86 MXFP8->BF16 cuBLAS   // beside the path's own bytes: the products' launch scratch
 
 }  // namespace
 
@@ -80,9 +81,15 @@ uint64_t PromptPath::work_bytes(int rows) const {
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
     sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    sum += mmq::q8_bytes(P, LT) + mmq::q8_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
+    sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    sum += (uint64_t) R * wide * 2 + (uint64_t) kMx8Bf16Elems * 2 + kBlasWorkspace;
+#else
     sum += prefill::mxfp8::act_bytes(R, LT) + prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4 + (uint64_t) (g.n_expert + 1) * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+#endif
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
@@ -98,6 +105,16 @@ bool PromptPath::alloc_all(std::string& err) {
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
     bounds_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     tok_ = (int32_t*) a((size_t) P * 4), dst_ = (int32_t*) a((size_t) P * 4), exp_ = (int32_t*) a((size_t) P * 4);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    xq_lat_ = a(mmq::q8_bytes(P, LT)), xq_h_ = a(mmq::q8_bytes(P, F));
+    blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    h_ = (float*) a((size_t) P * F * 4);
+    up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    xb_ = (uint16_t*) a((size_t) R * wide * 2);
+    wb_ = (uint16_t*) a((size_t) kMx8Bf16Elems * 2);
+    blas_ws_ = a(kBlasWorkspace);
+#else
     xq_lat_ = a(prefill::mxfp8::act_bytes(R, LT)), xq_h_ = a(prefill::mxfp8::act_bytes(P, F));
     blk_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     h_ = (float*) a((size_t) P * F * 4);
@@ -105,6 +122,7 @@ bool PromptPath::alloc_all(std::string& err) {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+#endif
     if (!ok) {
         cudaGetLastError();
         free_all();
@@ -165,9 +183,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         const uint64_t full_off = (uint64_t) NE;   // worst-case after full tier lend
         auto widest_for = [&](int bufs) -> int {
             const uint64_t stg = (uint64_t) bufs * full_off * slot;
-            for (int r = rows_; r >= kMinChunk; r = (r == kMinChunk ? 0 : std::max(kMinChunk, r / 2))) {
+            // Step down by kMinChunk (512) to find the exact widest chunk that fits after full tier lend
+            for (int r = rows_; r >= kMinChunk; r -= kMinChunk) {
                 if (work_bytes(r) + kMargin + stg <= max_avail) return r;
-                if (r == kMinChunk) break;
             }
             return 0;
         };
@@ -189,22 +207,27 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         // lending takes slots from every layer, so the staging grows by stage_bufs_ slots for each one a layer gives up
         const uint64_t short_b = need - avail, ask = need + short_b / 4 + (uint64_t) stage_bufs_ * short_b / (uint64_t) NL;
         bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
+        if (!lent && tier->slots() > 0) {
+            // If full tier lend fits this chunk width, lend all BEFORE shrinking rows_!
+            const uint64_t tier_b = (uint64_t) tier->slots() * slot;
+            const uint64_t need_full = own + (uint64_t) stage_bufs_ * (uint64_t) NE * slot;
+            if (avail + tier_b >= need_full || rows_ <= kMinChunk) {
+                const int64_t had = tier->slots();
+                tier->lend_all();
+                if (tier->slots() < had) {
+                    basalt::log::info("basalt mistral5", "prompt path: lent full VRAM expert tier (%lld slots) for %d-row chunks",
+                                      (long long) had, rows_);
+                    lent = true;
+                }
+            }
+        }
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
-            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+            rows_ = fit_ = std::max(kMinChunk, rows_ - kMinChunk);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
             round = -1;
             continue;
-        }
-        if (!lent && tier->slots() > 0) {   // partial lend overshot the tier's size: give up the full tier for prefill
-            const int64_t had = tier->slots();
-            tier->lend_all();
-            if (tier->slots() < had) {
-                basalt::log::info("basalt mistral5", "prompt path: lent full VRAM expert tier (%lld slots) for %d-row chunks",
-                                  (long long) had, rows_);
-                lent = true;
-            }
         }
         if (!lent && stage_bufs_ > 1) {     // tight 12 GB cards: single-buffer staging halves staging VRAM (~1.7 GiB saved)
             stage_bufs_ = 1;
@@ -308,6 +331,29 @@ void PromptPath::start(cudaStream_t st) {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (m.K % 128 == 0 && wb_ != nullptr) {
+        bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * m.K, st);
+        const cublasHandle_t h = (cublasHandle_t) blas_;
+        cublasSetStream(h, st);
+        cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+        const float one = 1.0f, zero = 0.0f;
+        const int64_t max_r = std::max<int64_t>(1, kMx8Bf16Elems / m.K);
+        const size_t row_bytes = (size_t) (m.K >> 7) * 132;
+        for (int64_t r0 = 0; r0 < m.rows; r0 += max_r) {
+            const int64_t sr = std::min(max_r, m.rows - r0);
+            mxfp8_to_bf16(m.w + (size_t) r0 * row_bytes, wb_, sr, m.K, st);
+            const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) sr, rows, (int) m.K, &one,
+                                                  wb_, CUDA_R_16BF, (int) m.K,
+                                                  xb_, CUDA_R_16BF, (int) m.K,
+                                                  &zero, y + r0, CUDA_R_32F, (int) m.rows,
+                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (e != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("mistral5 prompt mx8 cuBLAS status " + std::to_string((int) e));
+        }
+        return;
+    }
+#endif
     if (loaded_.insert({kTypeMxfp8, m.rows}).second) mmq::load(kTypeMxfp8, m.rows);
     const int32_t b[2] = {0, rows};
     cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
@@ -346,10 +392,54 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, P = rows * k;
+    const int sb = stage_bufs_ == 1 ? 0 : (l & 1);
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (loaded_.insert({kTypeMxfp4, F}).second) mmq::load(kTypeMxfp4, F);
+    if (loaded_.insert({kTypeMxfp4, LT}).second) mmq::load(kTypeMxfp4, LT);
+    bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
+    mmq::quantize(lat, tok_, xq_lat_, kTypeMxfp4, LT, LT, P, st);
+    if (staging_) cudaStreamWaitEvent(st, copied_[sb], 0);
+    const int64_t opt = std::max<int64_t>(8, (P + NE - 1) / NE);
+    mmq::Product up;
+    up.w_ptrs = up_ptrs_ + (size_t) l * NE;
+    up.type = kTypeMxfp4;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.n = NE;
+    up.xq = xq_lat_;
+    up.bounds = bounds_;
+    up.ids = iota_;
+    up.total_rows = P;
+    up.max_rows = rows;
+    up.opt_rows = opt;
+    up.dst = h_;
+    up.ld_dst = F;
+    mmq_->run(up, st);
+    relu2(h_, h_, (int64_t) P * F, g.clamp, st);
+    mmq::quantize(h_, nullptr, xq_h_, kTypeMxfp4, F, F, P, st);
+    mmq::Product dn;
+    dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
+    dn.type = kTypeMxfp4;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.n = NE;
+    dn.xq = xq_h_;
+    dn.bounds = bounds_;
+    dn.ids = dst_;
+    dn.total_rows = P;
+    dn.max_rows = rows;
+    dn.opt_rows = opt;
+    dn.dst = out;
+    dn.ld_dst = LT;
+    mmq_->run(dn, st);
+    if (staging_) {   // the buffer is free for the next layer that maps to it
+        cudaEventRecord(done_[sb], st);
+        if (l + stage_bufs_ < g.n_moe) issue(l + stage_bufs_);
+    }
+#else
     bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
     prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
     prefill::mxfp8::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
-    const int sb = stage_bufs_ == 1 ? 0 : (l & 1);
     if (staging_) cudaStreamWaitEvent(st, copied_[sb], 0);
     prefill::mxfp8::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
@@ -383,6 +473,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         cudaEventRecord(done_[sb], st);
         if (l + stage_bufs_ < g.n_moe) issue(l + stage_bufs_);
     }
+#endif
 }
 
 }  // namespace basalt::models::mistral5

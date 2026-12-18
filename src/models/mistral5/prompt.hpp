@@ -82,7 +82,8 @@ private:
     // the buffers of the products
     int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
     void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
-    uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    uint16_t* xb_ = nullptr;
+    uint16_t* wb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     void* sort_scr_ = nullptr;

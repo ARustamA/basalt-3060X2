@@ -492,4 +492,38 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
     check("gdp_gate_norm");
 }
 
+
+namespace {
+__global__ void mxfp8_to_bf16_kernel(const uint8_t* __restrict__ src, uint16_t* __restrict__ dst,
+                                     int64_t total_blocks) {
+    const int64_t blk = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (blk >= total_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* bp = src + blk * 132;
+    const int sub = lane >> 3;
+    const uint8_t e = bp[sub];
+    const float sc = (e == 0u || e == 0xffu) ? 0.0f : __uint_as_float((uint32_t) e << 23);
+    const uint8_t* qp = bp + 4 + lane * 4;
+    const uint32_t w = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16) | ((uint32_t) qp[3] << 24);
+    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w >> 16), __NV_E4M3);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+    uint2 out_v;
+    out_v.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out_v.y = *reinterpret_cast<const uint32_t*>(&b1);
+    *reinterpret_cast<uint2*>(dst + blk * 128 + lane * 4) = out_v;
+}
+}  // namespace
+
+void mxfp8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t rows, int64_t K, void* stream) {
+    const int64_t total_blocks = rows * (K >> 7);
+    if (total_blocks <= 0) return;
+    constexpr int kWarpsPerBlock = 8;
+    const int grid = (int) ((total_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    mxfp8_to_bf16_kernel<<<grid, kWarpsPerBlock * 32, 0, (cudaStream_t) stream>>>(src, dst, total_blocks);
+}
+
 }  // namespace basalt::models::mistral5
