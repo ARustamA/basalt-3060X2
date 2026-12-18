@@ -360,9 +360,10 @@ def hanja_filter_words(files: dict | None, penalty: float, known: set | None) ->
     mask_path = f"/tmp/basalt-hanja-mask-{os.getpid()}.bin"
     with open(mask_path, "wb") as f:
         f.write(mask)
-    think_start = vocab.get("<think>", -1)
-    think_end = vocab.get("</think>", -1)
-    print(tagged("hanja", f"{cnt} tokens penalized (-{penalty:g}), answer-only after </think>({think_end})"), flush=True)
+    think_start = vocab.get("<think>", vocab.get("[THINK]", -1))
+    think_end = vocab.get("</think>", vocab.get("[/THINK]", -1))
+    end_tag = "</think>" if "</think>" in vocab else ("[/THINK]" if "[/THINK]" in vocab else "none")
+    print(tagged("hanja", f"{cnt} tokens penalized (-{penalty:g}), answer-only after {end_tag}({think_end})"), flush=True)
     return [
         "--hanja-mask", mask_path,
         "--hanja-penalty", f"{penalty:g}",

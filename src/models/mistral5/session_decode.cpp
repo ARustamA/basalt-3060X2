@@ -52,6 +52,12 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
+model::Result Session::set_hanja_bias(const float* bias) {
+    std::string e;
+    if (!draws_.set_hanja_bias(bias, stream_, e)) return {model::Status::Error, "mistral5: " + e};
+    return {};
+}
+
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};

@@ -106,6 +106,25 @@ int SessionRuntime::init_after_input() {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             return 1;
         }
+    if (!o.hanja_mask.empty() && o.hanja_penalty > 0.0f && n_vocab > 0) {
+        std::ifstream mf(o.hanja_mask, std::ios::binary);
+        std::vector<uint8_t> raw((size_t) n_vocab, 0);
+        if (!mf || !mf.read(reinterpret_cast<char*>(raw.data()), n_vocab)) {
+            basalt::log::error("basalt serve", "hanja filter: failed to read %s (expected %lld bytes)",
+                               o.hanja_mask.c_str(), (long long) n_vocab);
+        } else {
+            std::vector<float> hbias((size_t) n_vocab, 0.0f);
+            size_t cnt = 0;
+            for (int64_t i = 0; i < n_vocab; ++i)
+                if (raw[(size_t) i]) { hbias[(size_t) i] = -o.hanja_penalty; ++cnt; }
+            for (auto& s : sessions_) {
+                if (const basalt::model::Result hr = s->set_hanja_bias(hbias.data()); !hr.ok())
+                    basalt::log::error("basalt serve", "hanja filter: %s", hr.message.c_str());
+            }
+            basalt::log::info("basalt serve", "hanja filter: %zu penalized tokens, penalty=-%.2f, think_start=%d, think_end=%d",
+                              cnt, o.hanja_penalty, (int) o.hanja_think_start, (int) o.hanja_think_end);
+        }
+    }
     note_free_vram();
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches

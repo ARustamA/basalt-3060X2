@@ -44,6 +44,10 @@ public:
     const float* bias() const { return bias_on_ ? d_bias_ : nullptr; }
     bool bias_on() const { return bias_on_; }
 
+    /// Persistent soft-penalty bias for CJK/kana filtering (null clears it).
+    bool set_hanja_bias(const float* host, cudaStream_t stream, std::string& err);
+    const float* hanja_bias() const { return hanja_on_ ? d_hanja_bias_ : nullptr; }
+
     /// Row `row` of the last window drawn again with the window's sampler `sp` at draw `sp.counter + row`, under `mask`
     /// (packed, (n_vocab + 31) / 32 words; null: none) and `bias` (n_vocab floats, in place of the request's; null: the
     /// request's). The pick lands in `h_pick[0]` through the device word `d_pick`, synced. `reserve_wide`: the wide
@@ -65,9 +69,11 @@ private:
     int n_vocab_ = 0;
     Take take_;
     float* d_bias_ = nullptr;            // the request's bias
+    float* d_hanja_bias_ = nullptr;      // persistent CJK/kana soft-penalty bias
     float* d_resample_bias_ = nullptr;   // one redraw's own bias
     uint32_t* d_mask_ = nullptr;         // one redraw's grammar mask
     bool bias_on_ = false;
+    bool hanja_on_ = false;
 };
 
 }  // namespace basalt::core

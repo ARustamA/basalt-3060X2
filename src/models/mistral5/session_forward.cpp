@@ -260,6 +260,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     if (!r.sampling) sp.temperature = 0.f;
     sp.counter += (uint64_t) t0;
     sp.logit_bias = draws_.bias();
+    sp.hanja_bias = sp.hanja_filter ? draws_.hanja_bias() : nullptr;
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
         const size_t n = (size_t) kRows * history_len_;
