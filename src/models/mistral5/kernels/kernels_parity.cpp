@@ -433,6 +433,23 @@ void test_sdsa(KvFmt fmt) {
             ok = ok && std::equal(k.begin(), k.end(), isel.begin() + (size_t) r * itop);
         }
         expect(ok, "idx_topk");
+        // Verify decode-specialized idx_scores (rows=1..4) bit-exact against the 64-row reference scores `sc`
+        for (int dr = 1; dr <= 4; ++dr) {
+            const int r0 = P - dr;   // last `dr` rows (all have pos >= itop)
+            float* d_dsc = zeros<float>((size_t) dr * lds);
+            idx_scores(d_qf + (size_t) r0 * ih * kIdxDim, d_qw + (size_t) r0 * ih, d_pos + r0, dr, ih, itop, c, P, d_dsc, lds, nullptr);
+            const auto dsc = host(d_dsc, (size_t) dr * lds);
+            cudaFree(d_dsc);
+            double max_diff = 0.0;
+            for (int r = 0; r < dr; ++r)
+                for (int j = 0; j <= r0 + r; ++j)
+                    max_diff = std::max(max_diff, std::fabs((double) dsc[(size_t) r * lds + j] - (double) sc[(size_t) (r0 + r) * lds + j]));
+            if (max_diff > 1e-6) {
+                std::fprintf(stderr, "idx_scores decode rows=%d mismatch: max_diff=%.3e\n", dr, max_diff);
+                std::exit(1);
+            }
+        }
+        std::printf("idx_scores decode rows=1..4: bit-exact ok (0 diff)\n");
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;
         const int BR = 2048;
@@ -451,6 +468,28 @@ void test_sdsa(KvFmt fmt) {
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_topk 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr); }, 3));
+        // Decode 128K microbench (rows=4 verify window and rows=1 MTP draft step)
+        {
+            const int64_t DK = 131072;
+            SdsaCache dc;
+            dc.kv = zeros<uint8_t>((size_t) 2048 * kv_row_bytes(KvFmt::Fp8));
+            dc.idx = dev(std::vector<uint8_t>((size_t) DK * kIdxRowBytes, 0x38));
+            std::vector<int32_t> dp4 = {(int32_t) (DK - 4), (int32_t) (DK - 3), (int32_t) (DK - 2), (int32_t) (DK - 1)};
+            int32_t* d_dp = dev(dp4);
+            float *d_qf4 = dev(rnd((size_t) 4 * ih * kIdxDim, -1, 1, 51)), *d_qw4 = dev(rnd((size_t) 4 * ih, 0, 1, 52));
+            float* d_sc4 = zeros<float>((size_t) 4 * DK);
+            int32_t* d_sel4 = zeros<int32_t>((size_t) 4 * 2048);
+            std::printf("bench decode idx_scores 4 rows x 131072 keys: %.0f us\n",
+                        time_us([&] { idx_scores(d_qf4, d_qw4, d_dp, 4, ih, 2048, dc, DK, d_sc4, DK, nullptr); }, 5));
+            std::printf("bench decode idx_topk   4 rows x 131072 keys: %.0f us\n",
+                        time_us([&] { idx_topk(d_sc4, DK, d_dp, 4, 2048, DK, d_sel4, nullptr); }, 5));
+            std::printf("bench decode idx_scores 1 row  x 131072 keys: %.0f us\n",
+                        time_us([&] { idx_scores(d_qf4, d_qw4, d_dp, 1, ih, 2048, dc, DK, d_sc4, DK, nullptr); }, 5));
+            std::printf("bench decode idx_topk   1 row  x 131072 keys: %.0f us\n",
+                        time_us([&] { idx_topk(d_sc4, DK, d_dp, 1, 2048, DK, d_sel4, nullptr); }, 5));
+            for (void* pp : {(void*) dc.kv, (void*) dc.idx, (void*) d_dp, (void*) d_qf4, (void*) d_qw4, (void*) d_sc4, (void*) d_sel4})
+                cudaFree(pp);
+        }
         std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,

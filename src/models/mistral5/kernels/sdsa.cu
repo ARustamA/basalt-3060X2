@@ -144,31 +144,16 @@ __device__ __forceinline__ void e4m3x4_to_f16x2_pair(uint32_t w, uint32_t& lo, u
     hi = (uint32_t) h1.x | ((uint32_t) h1.y << 16);
 }
 
-__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
-#else
-    uint32_t a0l, a0h, a1l, a1h, b0l, b0h;
-    e4m3x4_to_f16x2_pair(a[0], a0l, a0h);
-    e4m3x4_to_f16x2_pair(a[1], a1l, a1h);
-    e4m3x4_to_f16x2_pair(b0, b0l, b0h);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0l), "r"(a1l), "r"(a0h), "r"(a1h), "r"(b0l), "r"(b0h));
-    uint32_t a2l, a2h, a3l, a3h, b1l, b1h;
-    e4m3x4_to_f16x2_pair(a[2], a2l, a2h);
-    e4m3x4_to_f16x2_pair(a[3], a3l, a3h);
-    e4m3x4_to_f16x2_pair(b1, b1l, b1h);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a2l), "r"(a3l), "r"(a2h), "r"(a3h), "r"(b1l), "r"(b1h));
-#endif
 }
+#endif
 
 // grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,
 // a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B over the same
@@ -223,12 +208,34 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         a[1] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 4 * t]);
         a[2] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g][ks * 32 + 16 + 4 * t]);
         a[3] = *reinterpret_cast<const uint32_t*>(&sa[warp * 16 + g + 8][ks * 32 + 16 + 4 * t]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #pragma unroll
         for (int j = 0; j < kScoreKeys / 8; ++j) {
             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
             mma_e4m3(acc[j], a, b0, b1);
         }
+#else
+        uint32_t a0l, a0h, a1l, a1h, a2l, a2h, a3l, a3h;
+        e4m3x4_to_f16x2_pair(a[0], a0l, a0h);
+        e4m3x4_to_f16x2_pair(a[1], a1l, a1h);
+        e4m3x4_to_f16x2_pair(a[2], a2l, a2h);
+        e4m3x4_to_f16x2_pair(a[3], a3l, a3h);
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 8; ++j) {
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
+            uint32_t b0l, b0h, b1l, b1h;
+            e4m3x4_to_f16x2_pair(b0, b0l, b0h);
+            e4m3x4_to_f16x2_pair(b1, b1l, b1h);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                         : "r"(a0l), "r"(a1l), "r"(a0h), "r"(a1h), "r"(b0l), "r"(b0h));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                         : "r"(a2l), "r"(a3l), "r"(a2h), "r"(a3h), "r"(b1l), "r"(b1h));
+        }
+#endif
     }
     // A row g of the warp's tile is (row warp * 4 + g / 4, head g % 4), row g + 8 the row two further on: the heads of a
     // row are the lanes 4 apart, summed by two shuffles.
@@ -249,6 +256,96 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
                 const int kk = j * 8 + 2 * t + e;
                 if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
             }
+    }
+}
+
+// Decode-specialized indexer score kernel for rows <= 4 (all 8 warps split the 128 keys = 16 keys/warp, 0 idle warps,
+// and A is quantized to E4M3->FP16 once per block into shared memory). Bit-exact to idx_scores_kernel on sm_86.
+__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_decode_kernel(const float* __restrict__ qf,
+                                                                             const float* __restrict__ qw,
+                                                                             const int32_t* __restrict__ pos, int rows,
+                                                                             int top_k, const uint8_t* __restrict__ idx,
+                                                                             float* __restrict__ scores, int64_t ld) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
+    __shared__ int64_t s_n;
+    if (threadIdx.x == 0) {
+        int64_t n = 0;
+        for (int i = 0; i < rows; ++i) {
+            const int64_t ni = (int64_t) pos[i] + 1;
+            if (ni > top_k && ni > n) n = ni;
+        }
+        s_n = n;
+    }
+    __shared__ __align__(16) uint16_t sa_f16[16][kIdxDim + 8];
+    __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
+    __shared__ float sks[kScoreKeys];
+    __syncthreads();
+    if (key0 >= s_n) return;
+    // Load <= 16 query rows (rows * 4 heads) rounded through E4M3 -> FP16 once per block
+    for (int i = threadIdx.x; i < 16 * (kIdxDim / 4); i += kScoreWarps * 32) {
+        const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
+        uint2 out_f16 = make_uint2(0u, 0u);
+        if (ar / kIdxHeads < rows) {
+            const float4 v = *reinterpret_cast<const float4*>(qf + (size_t) ar * kIdxDim + 4 * c);
+            const uint32_t w = (uint32_t) to_e4m3(v.x) | (uint32_t) to_e4m3(v.y) << 8 |
+                               (uint32_t) to_e4m3(v.z) << 16 | (uint32_t) to_e4m3(v.w) << 24;
+            e4m3x4_to_f16x2_pair(w, out_f16.x, out_f16.y);
+        }
+        *reinterpret_cast<uint2*>(&sa_f16[ar][4 * c]) = out_f16;
+    }
+    for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
+        const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
+        const int64_t key = key0 + kk;
+        const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * kIdxRowBytes + 4 * c) : 0u;
+        if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = w;
+        else sks[kk] = __uint_as_float(w);
+    }
+    __syncthreads();
+
+    const int g = lane >> 2, t = lane & 3;
+    float acc[2][4] = {};   // each of the 8 warps computes 2 tiles of 8 keys = 16 keys
+#pragma unroll
+    for (int ks = 0; ks < kIdxDim / 32; ++ks) {
+        const uint2 va0 = *reinterpret_cast<const uint2*>(&sa_f16[g][ks * 32 + 4 * t]);
+        const uint2 va1 = *reinterpret_cast<const uint2*>(&sa_f16[g + 8][ks * 32 + 4 * t]);
+        const uint2 va2 = *reinterpret_cast<const uint2*>(&sa_f16[g][ks * 32 + 16 + 4 * t]);
+        const uint2 va3 = *reinterpret_cast<const uint2*>(&sa_f16[g + 8][ks * 32 + 16 + 4 * t]);
+#pragma unroll
+        for (int tj = 0; tj < 2; ++tj) {
+            const int j = warp * 2 + tj;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 4 * t]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sb[j * 8 + g][ks * 32 + 16 + 4 * t]);
+            uint32_t b0l, b0h, b1l, b1h;
+            e4m3x4_to_f16x2_pair(b0, b0l, b0h);
+            e4m3x4_to_f16x2_pair(b1, b1l, b1h);
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[tj][0]), "+f"(acc[tj][1]), "+f"(acc[tj][2]), "+f"(acc[tj][3])
+                         : "r"(va0.x), "r"(va1.x), "r"(va0.y), "r"(va1.y), "r"(b0l), "r"(b0h));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(acc[tj][0]), "+f"(acc[tj][1]), "+f"(acc[tj][2]), "+f"(acc[tj][3])
+                         : "r"(va2.x), "r"(va3.x), "r"(va2.y), "r"(va3.y), "r"(b1l), "r"(b1h));
+        }
+    }
+    const int h = g & 3;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = (g >> 2) + 2 * half;
+        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
+        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+#pragma unroll
+        for (int tj = 0; tj < 2; ++tj) {
+            const int j = warp * 2 + tj;
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v = w * fmaxf(acc[tj][2 * half + e], 0.0f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int kk = j * 8 + 2 * t + e;
+                if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+            }
+        }
     }
 }
 
@@ -583,6 +680,14 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    if (rows <= 4) {
+        const unsigned gx = (unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys);
+        idx_scores_decode_kernel<<<gx, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, c.idx, scores, ld);
+        check("idx_scores");
+        return;
+    }
+#endif
     const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
     idx_scores_kernel<<<grid, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, c.idx, scores, ld);
     check("idx_scores");
