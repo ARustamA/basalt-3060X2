@@ -321,16 +321,27 @@ def convert(a) -> None:
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
+        native_q8_suffixes = (
+            ".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+            ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
+            ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+            ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight",
+        )
+        q8_names = {
+            n for n, _, _, _, t in tensors
+            if a.dense_q8_0 and t.type_name == "BF16" and len(t.shape) == 2
+            and n.startswith("blk.") and n.endswith(native_q8_suffixes)
+        }
         if mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
-            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n), force_native=q8_names)
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
-            dense = S.Dense(model, a.compat_bf16, arch)
+            dense = S.Dense(model, a.compat_bf16, arch, force_native=q8_names)
             # a dense model (no routed experts, qwen4exp's n_expert 0) has no experts section
             experts = S.Experts(model) if any(n.endswith("_exps.weight") for n in model.where) else None
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
@@ -375,7 +386,32 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            if q8_names:
+                import numpy as np, types as _types
+                import quant_codecs as QC
+                q8_tensors, gguf_parts = [], []
+                for n, src, off, size, ti in tensors:
+                    if n in q8_names:
+                        n_elems = int(ti.shape[0]) * int(ti.shape[1])
+                        q8_size = (n_elems // 32) * 34
+                        new_ti = _types.SimpleNamespace(type_name="Q8_0", type_id=8, shape=ti.shape)
+                        if dry:
+                            gguf_parts.append((src, off, q8_size))
+                        else:
+                            with open(src, "rb") as _f:
+                                _f.seek(off)
+                                raw = _f.read(size)
+                            q8_b = QC.q8_0(QC._bf16_to_f32(np.frombuffer(raw, dtype="<u2")))
+                            assert len(q8_b) == q8_size, (n, len(q8_b), q8_size)
+                            gguf_parts.append(q8_b)
+                        q8_tensors.append((n, src, off, q8_size, new_ti))
+                    else:
+                        gguf_parts.append((src, off, size))
+                        q8_tensors.append((n, src, off, size, ti))
+                tensors = q8_tensors
+                offs = w.add_parts("gguf", gguf_parts, TENSOR_ALIGN)
+            else:
+                offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
             own_entries = {}
@@ -882,8 +918,8 @@ def main():
         return
     if a.dflash2:
         ap.error("--dflash2 needs --checkpoint")
-    if a.dense_q8_0:
-        ap.error("--dense-q8-0 needs --sections-from with --checkpoint or --exl3")
+    if a.dense_q8_0 and not a.gguf:
+        ap.error("--dense-q8-0 needs --gguf, or --sections-from with --checkpoint or --exl3")
     if a.stream_shards:
         ap.error("--stream-shards needs a DeepSeek-V4.1 --checkpoint")
     if not a.gguf:

@@ -285,7 +285,7 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None, force_native=None):
         """`only`: a predicate on tensor names; the tensors it rejects are not in this pool."""
         self.model = model
         self.arch = arch
@@ -300,7 +300,7 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            native = (force_native is not None and name in force_native) or (t.type_name not in FLOAT and arch.native(name, t.type_name))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
