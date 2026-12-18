@@ -143,6 +143,8 @@ services:
                 eng.pop(k, None)
             if is_mistral5:
                 eng["vram-reserve-mib"] = 600
+                if os.path.exists("/data/.cache/basalt/mistral5-29x512.prof"):
+                    eng["expert-profile"] = "/data/.cache/basalt/mistral5-29x512.prof"
         elif is_qwen4:
             eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
         if (is_qwen_fn or is_qwen4 or is_deepseek) and ple_io in ("ram", "direct"):
