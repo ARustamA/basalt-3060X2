@@ -526,4 +526,42 @@ void mxfp8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t rows, int64_t K, v
     mxfp8_to_bf16_kernel<<<grid, kWarpsPerBlock * 32, 0, (cudaStream_t) stream>>>(src, dst, total_blocks);
 }
 
+
+namespace {
+__global__ void split_peer_ids_kernel(const int32_t* __restrict__ ids, const uint8_t* __restrict__ is_peer, int n,
+                                      int32_t* __restrict__ main_ids, int32_t* __restrict__ peer_ids,
+                                      int32_t* __restrict__ main_tok_zero) {
+    const int i = (int) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    const bool p = e >= 0 && is_peer[e] != 0;
+    main_ids[i] = p ? -1 : e;
+    peer_ids[i] = p ? e : -1;
+    main_tok_zero[i] = 0;
+}
+
+__global__ void scatter_rows_f32_kernel(const float* __restrict__ src, const int32_t* __restrict__ dst_ids, int n,
+                                        int width4, float* __restrict__ dst) {
+    const int r = (int) blockIdx.x;
+    if (r >= n) return;
+    const int32_t dr = dst_ids[r];
+    if (dr < 0) return;
+    const float4* sp = reinterpret_cast<const float4*>(src + (size_t) r * (size_t) (width4 * 4));
+    float4* dp = reinterpret_cast<float4*>(dst + (size_t) dr * (size_t) (width4 * 4));
+    for (int i = threadIdx.x; i < width4; i += blockDim.x) dp[i] = sp[i];
+}
+}  // namespace
+
+void split_peer_ids(const int32_t* ids, const uint8_t* is_peer, int n, int32_t* main_ids, int32_t* peer_ids,
+                    int32_t* main_tok_zero, void* stream) {
+    if (n <= 0) return;
+    const int grid = (n + 255) / 256;
+    split_peer_ids_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(ids, is_peer, n, main_ids, peer_ids, main_tok_zero);
+}
+
+void scatter_rows_f32(const float* src, const int32_t* dst_ids, int n, int width, float* dst, void* stream) {
+    if (n <= 0 || width <= 0) return;
+    scatter_rows_f32_kernel<<<n, 192, 0, (cudaStream_t) stream>>>(src, dst_ids, n, width >> 2, dst);
+}
+
 }  // namespace basalt::models::mistral5

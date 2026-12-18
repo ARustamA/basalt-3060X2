@@ -42,6 +42,9 @@ void write_streams(float* streams, const float* update, const float* write, cons
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
+void split_peer_ids(const int32_t* ids, const uint8_t* is_peer, int n, int32_t* main_ids, int32_t* peer_ids,
+                    int32_t* main_tok_zero, void* stream);
+void scatter_rows_f32(const float* src, const int32_t* dst_ids, int n, int width, float* dst, void* stream);
 void mxfp8_to_bf16(const uint8_t* src, uint16_t* dst, int64_t rows, int64_t K, void* stream);
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
